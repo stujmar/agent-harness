@@ -3,6 +3,7 @@ import path from 'node:path';
 import { tool } from '@strands-agents/sdk';
 import { z } from 'zod';
 import { isChatJournal } from './chat-history.js';
+import { LOG_FOLDER } from './trace.js';
 
 const MAX_READ_CHARS = 8000;
 const MAX_ENTRIES = 10_000;
@@ -13,6 +14,8 @@ const inside = (root, target) => {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 };
 const messageOf = (err) => err instanceof Error ? err.message : String(err);
+// The harness's diagnostic traces and session.json (LOG_FOLDER at the working root) are not project files.
+const isHarnessLog = (rel) => rel.split(/[\\/]/)[0] === LOG_FOLDER;
 
 export const WORKSPACE_PROMPT =
   'You can inspect the selected working folder with get_working_directory, list_files, read_file and search_files. ' +
@@ -27,6 +30,7 @@ export async function resolveWorkspacePath(root, rel = '.') {
   const abs = path.resolve(root, rel);
   if (!inside(root, abs)) throw new Error('path is outside the working folder');
   if (isChatJournal(path.relative(root, abs))) throw new Error('the private agent chat journal is not a project file');
+  if (isHarnessLog(path.relative(root, abs))) throw new Error('the harness diagnostic log is not a project file');
   const realRoot = await fs.realpath(root);
   let existing = abs;
   for (;;) {
@@ -60,7 +64,7 @@ export async function listWorkspaceDirectory(root, folder = '') {
   const handle = await fs.opendir(dir);
   for await (const entry of handle) {
     if (entry.name === '.DS_Store') continue;
-    if (!parts.length && (entry.name === 'planning' || isChatJournal(entry.name))) continue;
+    if (!parts.length && (entry.name === 'planning' || entry.name === LOG_FOLDER || isChatJournal(entry.name))) continue;
     if (entries.length === MAX_ENTRIES) {
       truncated = true;
       break;
@@ -85,7 +89,8 @@ export async function archiveWorkspaceContents(root, archiveRoot, protectedPaths
   if (names.some((name) => name.toLowerCase() === '.git')) {
     throw Object.assign(new Error('Choose a dedicated working folder, not a Git checkout root.'), { status: 403 });
   }
-  const entries = names.filter((name) => !isChatJournal(name));
+  // The harness log folder stays put: the live trace is open in it, and past sessions are still useful.
+  const entries = names.filter((name) => !isChatJournal(name) && name !== LOG_FOLDER);
   if (!entries.length) return { moved: 0 };
 
   await fs.mkdir(archiveRoot, { recursive: true, mode: 0o700 });
@@ -115,7 +120,7 @@ async function* walk(root, dir, state) {
       return;
     }
     if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
-    if (dir === root && isChatJournal(entry.name)) continue;
+    if (dir === root && (isChatJournal(entry.name) || entry.name === LOG_FOLDER)) continue;
     const abs = path.join(dir, entry.name);
     yield { abs, rel: path.relative(root, abs).split(path.sep).join('/'), entry };
     if (entry.isDirectory()) folders.push(abs);

@@ -1,7 +1,7 @@
 // Express server for the local agent chat page.
 //
 //   GET  /            the chat page (../index.html)
-//   POST /log         saves one reply's stats as a timestamped JSON file in ../logs
+//   POST /log         saves one reply's stats as a timestamped JSON file in <working folder>/logs
 //
 // Plus a harness that sends requests to a local Ollama model through Strands agents.
 //
@@ -27,7 +27,7 @@
 // Run:  pnpm start                    (starts SearXNG in Docker, then this server; needs Docker, Node 22+)
 //       node server.js --verbose      (also log what each agent does; see trace.js)
 // Env:  PORT (8000), OLLAMA_BASE_URL (http://localhost:11434/v1), MODEL_ID (qwen3:14b),
-//       SEARXNG_URL (http://localhost:8080), WORK_DIR (../working)
+//       SEARXNG_URL (http://localhost:8080), WORK_DIR (../working). Logs go to <WORK_DIR>/logs.
 
 import express from 'express';
 import { execFile } from 'node:child_process';
@@ -43,7 +43,7 @@ import {
   assertWriteAllowed, currentInvocationPolicy, invokeWithDeadline, MAX_MODEL_OUTPUT_TOKENS, withInvocationPolicy,
 } from './invocation.js';
 import { z } from 'zod';
-import { USAGE, initializeLogging, log, observe, parseCliArgs, preview, traceContext } from './trace.js';
+import { LOG_FOLDER, USAGE, initializeLogging, log, observe, parseCliArgs, preview, recordAgentConfig, traceContext } from './trace.js';
 import { loadAgentSettings } from './agents.js';
 import { OVERVIEW_FILE, PLAN_DIR } from './plan.js';
 import { assignFileStepsToWriters, checkPlan, executorNames, inspectPlan, missingStepPrompts, readPlan, runPlan } from './plan-runner.js';
@@ -76,9 +76,9 @@ const VERBOSE = cli.verbose;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PAGE = path.join(ROOT, 'index.html');
-const LOG_DIR = path.join(ROOT, 'logs');
-const TRACE_DIR = process.env.LOG_DIR ? path.resolve(process.env.LOG_DIR) : LOG_DIR;
-const TRACE_FILE = initializeLogging({ dir: TRACE_DIR, verbose: VERBOSE });
+// Traces and session.json live in <working folder>/logs (see startLogSession). The repo's own logs/
+// folder is only read: older chat journals were copied from there.
+const LEGACY_LOG_DIR = path.join(ROOT, LOG_FOLDER);
 const MAX_BODY = '64kb';
 
 const PORT = Number(process.env.PORT ?? 8000);
@@ -198,7 +198,8 @@ try {
   log('server', 'workspace access failed', { workDir: WORK_DIR, error }, 'error');
   throw error;
 }
-log('server', 'workspace access verified', { workDir: WORK_DIR, traceFile: TRACE_FILE });
+startLogSession();
+log('server', 'workspace access verified');
 
 // Points the file agent at another folder. The folder must already exist.
 // Live updates for the open page. The harness watches the working folder once and pushes the changed
@@ -232,6 +233,12 @@ function watchWorkDir() {
   }
 }
 
+// Each working folder gets its own log session: <folder>/logs/<date>_<ULID>.jsonl, plus its entry in
+// <folder>/logs/session.json. Changing the folder starts a new session in the new folder.
+function startLogSession() {
+  initializeLogging({ dir: path.join(WORK_DIR, LOG_FOLDER), verbose: VERBOSE, details: { workDir: WORK_DIR, model: MODEL_ID } });
+}
+
 async function setWorkDir(dir) {
   const real = await fs.realpath(dir);
   if (!(await fs.stat(real)).isDirectory()) throw new Error('that is not a folder');
@@ -242,7 +249,9 @@ async function setWorkDir(dir) {
     error.status = 409;
     throw error;
   }
+  log('/api/workdir', 'working folder changed', { next: real });
   WORK_DIR = real;
+  startLogSession();
   watchWorkDir();
   for (const res of eventClients) sendEvent(res, 'folder', { workDir: WORK_DIR });
 }
@@ -279,7 +288,7 @@ const assetTools = createAssetTools(() => WORK_DIR, {
   },
   written: (file) => {
     activityLog.getStore()?.files.add(file);
-    log('assets', 'asset saved', { file, workDir: WORK_DIR }, 'debug');
+    log('assets', 'asset saved', { file }, 'debug');
   },
   inspected: (entry) => activityLog.getStore()?.inspections.push(entry),
   failed: (file, error) => log('assets', 'asset validation or rendering failed', { file, error }, 'error'),
@@ -335,7 +344,7 @@ async function writeWorkspaceText(file, content, append = false, owner = null) {
   if (planFile) {
     planAuthors.set(abs, updatePlanSnapshot(previous, append ? (previous?.content ?? '') + content : content, owner));
   }
-  log('write_file', `${file} ${append ? 'appended' : 'wrote'} ${content.length} chars`, { owner, workDir: WORK_DIR, file, append }, 'debug');
+  log('write_file', `${file} ${append ? 'appended' : 'wrote'} ${content.length} chars`, { owner, file, append }, 'debug');
   activityLog.getStore()?.files.add(path.relative(WORK_DIR, abs).split(path.sep).join('/'));
 }
 
@@ -355,7 +364,7 @@ async function createWorkspaceFolder(folder, owner = null) {
   await resolveInWorkDir(folder);
   const relative = path.relative(WORK_DIR, abs).split(path.sep).join('/');
   if (relative) activity?.files.add(`${relative}/`);
-  log('write_file', `${folder} created folder`, { owner, workDir: WORK_DIR, file: folder }, 'debug');
+  log('write_file', `${folder} created folder`, { owner, file: folder }, 'debug');
 }
 
 // Writes `content` to `file` inside the working folder. Resolves with the message for the model.
@@ -758,7 +767,8 @@ function makeAgent(name, events, chain = [], messages) {
       event.agent.cancel({ message: `Stopped after calling ${toolName} ${verdict.count} times in a row without doing anything else.` });
     }
   });
-  log(name, 'agent configured', { tools: tools.map((entry) => entry.name), systemPrompt: agent.systemPrompt }, 'debug');
+  recordAgentConfig(name, { tools: tools.map((entry) => entry.name), systemPrompt: agent.systemPrompt });
+  log(name, 'agent configured', {}, 'debug');
   return events ? announce(agent, events, name) : agent;
 }
 
@@ -999,7 +1009,7 @@ function bindResponseCancellation(res) {
 
 const app = express();
 app.use((req, res, next) => {
-  const context = { requestId: randomUUID(), route: req.path, workDir: WORK_DIR };
+  const context = { requestId: randomUUID(), route: req.path };
   traceContext.run(context, () => {
     const started = Date.now();
     const planPoll = req.method === 'GET' && ['/api/plan', '/api/tickets', '/api/workspace', '/api/chat/history'].includes(req.path);
@@ -1073,8 +1083,7 @@ app.delete('/api/workspace', async (req, res) => {
   clearingWorkspace = true;
   try {
     const home = await fs.realpath(homedir());
-    const result = await archiveWorkspaceContents(dir, path.join(home, '.local-agent-workspace-trash'),
-      [home, ROOT, await fs.realpath(TRACE_DIR)]);
+    const result = await archiveWorkspaceContents(dir, path.join(home, '.local-agent-workspace-trash'), [home, ROOT]);
     res.json(result);
   } catch (error) {
     log('/api/workspace', 'could not clear the working folder', { error }, 'error');
@@ -1119,7 +1128,6 @@ app.post('/api/workdir/pick', async (_req, res) => {
     if (picked === null) return res.json({ cancelled: true, path: WORK_DIR });
     if (activeRequests || planRunning) return res.status(409).json({ error: 'An agent request started while choosing a folder. Try again after it finishes.' });
     await setWorkDir(picked);
-    log('/api/workdir', `working folder set to ${WORK_DIR}`);
     res.json({ path: WORK_DIR });
   } catch (err) {
     log('/api/workdir', `could not set working folder: ${errorMessage(err)}`);
@@ -1141,8 +1149,9 @@ app.post('/log', async (req, res) => {
     `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_` +
     `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}_` +
     `${pad(now.getMilliseconds(), 3)}.json`;
-  await fs.mkdir(LOG_DIR, { recursive: true });
-  await fs.writeFile(path.join(LOG_DIR, name), JSON.stringify(req.body, null, 2) + '\n', 'utf8');
+  const logDir = path.join(WORK_DIR, LOG_FOLDER);
+  await fs.mkdir(logDir, { recursive: true });
+  await fs.writeFile(path.join(logDir, name), JSON.stringify(req.body, null, 2) + '\n', 'utf8');
   res.status(201).json({ file: name });
 });
 
@@ -1175,7 +1184,7 @@ const workspaceSessions = new Map();
 
 function workspaceChat() {
   if (!workspaceChats.has(WORK_DIR)) {
-    workspaceChats.set(WORK_DIR, openChatHistory(WORK_DIR, TRACE_DIR, (message) => log('chat history', message, {}, 'warn')));
+    workspaceChats.set(WORK_DIR, openChatHistory(WORK_DIR, LEGACY_LOG_DIR, (message) => log('chat history', message, {}, 'warn')));
   }
   return workspaceChats.get(WORK_DIR);
 }
@@ -1386,7 +1395,7 @@ const server = app.listen(PORT, '127.0.0.1');
 server.once('listening', () => {
   watchWorkDir();
   console.log(`Serving on http://127.0.0.1:${PORT} — chat page, /log and the agent harness (${MODEL_ID} via ${OLLAMA_BASE_URL})`);
-  log('server', 'detailed diagnostic logging enabled', { traceFile: TRACE_FILE, verboseConsole: VERBOSE, model: MODEL_ID, workDir: WORK_DIR });
+  log('server', 'detailed diagnostic logging enabled');
 });
 server.on('error', (error) => {
   log('server', `listener failed: ${errorMessage(error)}`, { error }, 'error');

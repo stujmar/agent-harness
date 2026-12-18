@@ -15,7 +15,7 @@ test('nested QA and fan-out agents can discover, list, read and search the worki
   await fs.mkdir(base, { recursive: true });
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const root = path.join(base, 'working');
-  const logDir = path.join(base, 'logs');
+  const logDir = path.join(root, 'logs');
   await fs.mkdir(root);
   await fs.writeFile(path.join(root, 'index.html'), 'ROOT_FILE_MARKER\n');
   const requests = [];
@@ -156,7 +156,7 @@ test('nested QA and fan-out agents can discover, list, read and search the worki
   await new Promise((resolve) => portReservation.close(resolve));
   const startHarness = () => spawn(process.execPath, ['server.js'], {
     cwd: fileURLToPath(new URL('../', import.meta.url)),
-    env: { ...process.env, HOME: base, PORT: String(port), WORK_DIR: root, LOG_DIR: logDir, OLLAMA_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, SEARXNG_URL: `http://127.0.0.1:${model.address().port}` },
+    env: { ...process.env, HOME: base, PORT: String(port), WORK_DIR: root, OLLAMA_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, SEARXNG_URL: `http://127.0.0.1:${model.address().port}` },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   async function stopHarness(child) {
@@ -419,8 +419,12 @@ test('nested QA and fan-out agents can discover, list, read and search the worki
     }
     assert.ok(body.messages.some((entry) => entry.role === 'system' && entry.content.includes('selected working folder')));
   }
-  const traceFiles = await fs.readdir(logDir);
+  const traceFiles = (await fs.readdir(logDir)).filter((name) => name.endsWith('.jsonl'));
   assert.equal(traceFiles.length, 1);
+  const session = JSON.parse(await fs.readFile(path.join(logDir, 'session.json'), 'utf8'));
+  assert.deepEqual(Object.keys(session), traceFiles);
+  assert.equal(session[traceFiles[0]].workDir, root);
+  assert.ok(session[traceFiles[0]].agents?.developer?.systemPrompt);
   const records = (await fs.readFile(path.join(logDir, traceFiles[0]), 'utf8')).trim().split('\n').map(JSON.parse);
   const pollRecords = records.filter((record) => record.route === '/api/plan');
   assert.equal(pollRecords.length, 1);

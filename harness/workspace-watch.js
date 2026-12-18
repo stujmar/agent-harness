@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isChatJournal } from './chat-history.js';
+import { LOG_FOLDER } from './trace.js';
 
-// Churn that never changes what the page shows: dependency installs, git internals, Finder metadata.
-const IGNORED = /(^|\/)(node_modules|\.git)(\/|$)|(^|\/)\.DS_Store$/;
+// Churn that never changes what the page shows: dependency installs, git internals, Finder metadata,
+// and the harness's own trace log written on every request (<working folder>/logs/).
+const IGNORED = new RegExp(`(^|/)(node_modules|\\.git)(/|$)|(^|/)\\.DS_Store$|^${LOG_FOLDER}(/|$)`);
 
 // Past this many distinct paths in one batch (a clean-up, a large install), clients refetch everything.
 export const MAX_CHANGED_PATHS = 500;

@@ -49,7 +49,7 @@ pnpm install
 pnpm start         # http://127.0.0.1:8000
 ```
 
-Then open `http://127.0.0.1:8000`. Each reply's stats are saved as a timestamped JSON file in `logs/` (git-ignored). Opening `index.html` directly still works, but nothing gets logged.
+Then open `http://127.0.0.1:8000`. Each reply's stats are saved as a timestamped JSON file in the working folder's `logs/` folder (git-ignored). Opening `index.html` directly still works, but nothing gets logged.
 
 Each agent-mode conversation has its own private `.local-agent-chat-<number>.jsonl` log in the
 selected working folder. The **+** button next to the folder picker (or **New chat**) starts a
@@ -61,8 +61,8 @@ router pauses for user input, but excludes time spent waiting for the user. A re
 browser closes; if the harness stops mid-reply, the partial turn is marked interrupted on restart.
 The router resumes with completed text turns, not prior internal tool state. Selecting another
 working folder loads that folder's history; folder selection resets on harness restart. Existing
-`.local-agent-chat.jsonl` journals remain readable, and the matching older journal in `logs/` (or
-`LOG_DIR`) is copied on first access if the workspace has no journals yet.
+`.local-agent-chat.jsonl` journals remain readable, and the matching older journal in the repo's
+`logs/` folder is copied on first access if the workspace has no journals yet.
 
 Journals contain full chat content, including attached text sent to the model. Keep them local; they
 are not redacted or automatically pruned. If an active journal is deleted while the harness is
@@ -73,9 +73,13 @@ still talks directly to Ollama and its transcript is browser-only.
 Command-line flags:
 
 - `pnpm start` logs every request that reaches `/api/chat` or `/api/fanout`, with its outcome and timing.
-- Every server start creates a private `logs/YYYY-MM-DD_<ULID>.jsonl` diagnostic trace, even without `--verbose`.
+- Every server start creates a private `logs/YYYY-MM-DD_<ULID>.jsonl` diagnostic trace inside the working folder,
+  even without `--verbose`. Each log folder is self-contained: the trace and `logs/session.json` travel with the project.
   The date prefix uses UTC, matching trace timestamps, so filenames sort by date.
-  It records request/session IDs, working root, effective agent prompts and tools, model timings,
+  Values that stay the same for the whole run are not repeated on every line. `logs/session.json` maps each trace
+  file to its session: the pid, start time, working folder, model, verbose flag and each agent's system prompt and
+  tool list. Choosing another working folder starts a new session in that folder.
+  The traces record request/session IDs, model timings,
   tool inputs/results, replies, command output, plan execution/reviews, retries and stops.
   Large text fields are capped at 12,000 characters and marked as truncated. Errors include stacks;
   file-tool failures returned as text are flagged as failures rather than just successful tool calls.
@@ -84,7 +88,8 @@ Command-line flags:
   and premature disconnects are still logged.
 - Traces redact common credential keys and bearer tokens, but can still contain private project
   content. Keep `logs/` local and inspect/redact before sharing. Files are owner-readable/writable
-  only; old trace files are not automatically deleted. `LOG_DIR` overrides the diagnostic directory.
+  only; old trace files are not automatically deleted. The agent file tools, the file list and folder
+  clearing skip `logs/`, so it stays out of the project's files and is not archived with them.
 - Restart the backend after code or agent-setting changes. Existing sessions do not reload prompts.
 - If startup reports `EADDRINUSE`, another process owns port 8000. Inspect it with `lsof -nP -iTCP:8000 -sTCP:LISTEN`, stop the old backend, then restart; only one backend can use that port.
 - `node server.js --help` lists the options.

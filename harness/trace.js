@@ -27,18 +27,28 @@ Options:
   -v, --verbose   log agent activity: model calls, tool calls and sub-agent handoffs
   -h, --help      show this help and exit
 
-Detailed, redacted traces are always saved in logs/YYYY-MM-DD_<ULID>.jsonl (UTC date).
+Detailed, redacted traces are saved in <working folder>/logs/YYYY-MM-DD_<ULID>.jsonl (UTC date),
+with the values that stay the same for the whole run (pid, working folder, model, agent prompts
+and tools) in <working folder>/logs/session.json.
 Without --verbose stdout shows requests and outcomes only.
 With pnpm:  pnpm start -- --verbose   (or: pnpm start --verbose)`;
 
 const PREVIEW_CHARS = 120;
 const MAX_TRACE_CHARS = 12_000;
 const ULID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+// The folder inside the working folder that holds traces and session.json.
+export const LOG_FOLDER = 'logs';
+const SESSION_FILE = 'session.json';
 export const traceContext = new AsyncLocalStorage();
 let traceFile;
+let sessionFile;
+let sessionKey;
+let session = {};
 let verboseConsole = false;
 
-export function initializeLogging({ dir, verbose = false }) {
+// Starts a new log session in `dir`: one trace file, plus its entry in session.json. Values that do not
+// change between requests belong in `details` (for example workDir and model), not in every trace line.
+export function initializeLogging({ dir, verbose = false, details = {} }) {
   fs.mkdirSync(dir, { recursive: true });
   const now = new Date();
   let value = (BigInt(now.getTime()) << 80n) | BigInt(`0x${randomBytes(10).toString('hex')}`);
@@ -50,7 +60,32 @@ export function initializeLogging({ dir, verbose = false }) {
   traceFile = path.join(dir, `${now.toISOString().slice(0, 10)}_${id}.jsonl`);
   fs.writeFileSync(traceFile, '', { flag: 'wx', mode: 0o600 });
   verboseConsole = verbose;
+  sessionFile = path.join(dir, SESSION_FILE);
+  sessionKey = path.basename(traceFile);
+  session = { pid: process.pid, startedAt: now.toISOString(), verbose, ...details };
+  saveSession();
   return traceFile;
+}
+
+// session.json maps each trace file name to its session. Other sessions in the folder are kept.
+function saveSession() {
+  let sessions = {};
+  try {
+    sessions = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  sessions[sessionKey] = session;
+  const temp = `${sessionFile}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(sessions, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(temp, sessionFile);
+}
+
+// Agent prompts and tool lists are the same on every request for an agent, so they are stored once per session.
+export function recordAgentConfig(name, config) {
+  if (!sessionKey || session.agents?.[name]) return;
+  session.agents = { ...session.agents, [name]: redact(config) };
+  saveSession();
 }
 
 function redact(value, key = '', depth = 0) {
@@ -90,7 +125,7 @@ export function timestamp() {
 }
 
 export function log(scope, message, details = {}, level = 'info') {
-  const record = redact({ at: timestamp(), pid: process.pid, level, ...traceContext.getStore(), scope, message, details });
+  const record = redact({ at: timestamp(), level, ...traceContext.getStore(), scope, message, details });
   if (traceFile) {
     try {
       fs.appendFileSync(traceFile, JSON.stringify(record) + '\n', 'utf8');
