@@ -14,7 +14,8 @@ const props = defineProps({
 
 const look = computed(() => AGENTS[props.agent]);
 
-// Status steps collapse into one bubble that shows the latest step; the caret opens the rest.
+// Status steps collapse into one bubble that shows the latest step. The count and caret
+// sit in the header, on the far right, so they stay visible while the bubble scrolls.
 const expanded = ref(false);
 </script>
 
@@ -27,20 +28,21 @@ const expanded = ref(false);
     <div class="agent-head">
       <span class="agent-icon" aria-hidden="true" v-html="look.icon"></span>
       <h2>{{ look.title }}</h2>
+      <button
+        v-if="steps.length > 1"
+        type="button"
+        class="status-toggle"
+        :aria-expanded="expanded"
+        :aria-label="`${expanded ? 'Collapse' : 'Expand'} ${steps.length} steps`"
+        @click="expanded = !expanded"
+      >
+        <span class="status-count">{{ steps.length }}</span>
+        <span class="caret" aria-hidden="true"></span>
+      </button>
     </div>
     <div class="bubbles" role="log" aria-live="polite">
       <div v-if="steps.length" class="bubble status-bubble" :class="{ open: expanded }">
-        <button
-          type="button"
-          class="status-toggle"
-          :aria-expanded="expanded"
-          :disabled="steps.length < 2"
-          @click="expanded = !expanded"
-        >
-          <span class="status-latest">{{ steps[steps.length - 1] }}</span>
-          <span v-if="steps.length > 1" class="status-count">{{ steps.length }}</span>
-          <span v-if="steps.length > 1" class="caret" aria-hidden="true"></span>
-        </button>
+        <span class="status-latest">{{ steps[steps.length - 1] }}</span>
         <ol v-if="expanded" class="status-list">
           <li v-for="(step, i) in steps" :key="i">{{ step }}</li>
         </ol>
@@ -109,35 +111,34 @@ h2 {
 .status-bubble {
   width: 100%;
 }
+// Count and caret: pinned to the far right of the header (h2 takes the free space).
 .status-toggle {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: .5rem;
-  width: 100%;
-  min-width: 0;
-  padding: 0;
+  gap: .4rem;
+  margin: 0;
+  padding: .25rem .35rem;
   font: inherit;
-  line-height: 1.5;
-  color: inherit;
-  text-align: left;
+  line-height: 1;
+  color: var(--agent);
   background: none;
   border: none;
+  border-radius: $radius-sm;
   cursor: pointer;
 }
-.status-toggle:disabled { cursor: default; }
-.status-toggle:focus-visible { outline: 2px solid var(--agent); outline-offset: 2px; border-radius: $radius-sm; }
+.status-toggle:focus-visible { outline: 2px solid var(--agent); outline-offset: 2px; }
 .status-latest {
-  flex: 1;
-  min-width: 0;
+  display: block;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .status-count {
   flex: none;
-  min-width: 1.5em;
-  font-size: .8em;
-  line-height: 1.5em;
+  min-width: 1.25em;
+  font-size: .75rem;
+  line-height: 1.25rem;
   text-align: center;
   color: var(--agent);
 }
@@ -145,13 +146,12 @@ h2 {
   flex: none;
   width: .45em;
   height: .45em;
-  margin-right: .2em;
   border-right: 2px solid currentColor;
   border-bottom: 2px solid currentColor;
   transform: rotate(45deg);
   transition: transform .15s;
 }
-.status-bubble.open .caret { transform: rotate(-135deg); }
+.status-toggle[aria-expanded="true"] .caret { transform: rotate(-135deg); }
 .status-list {
   margin: .4rem 0 .1rem;
   padding-left: 1.2em;
