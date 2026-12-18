@@ -6,7 +6,10 @@ export const isUrgent = ({ priority }) => priority === 'critical' || priority ==
 // Unclassified failures must not be silently treated as minor bugs.
 export function qaFindings(text, verdict, commands) {
   const findings = [];
-  for (const line of text.split('\n')) {
+  for (const raw of text.split('\n')) {
+    // Follow-ups share the existing ticket store and priority rules. A label
+    // alone cannot downgrade a blocker or an unclassified finding.
+    const line = raw.replace(/^(\s*(?:[-*]\s*)?)Follow[- ]up:/i, '$1Bug:');
     if (!/^\s*(?:[-*]\s*)?Bug:/i.test(line)) continue;
     const match = line.match(/^\s*(?:[-*]\s*)?Bug:\s*\[([^\]]+)\]\s*(.+)$/i);
     if (!match) {

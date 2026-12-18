@@ -193,10 +193,11 @@ export async function createAtomicPlan({ dir, executors, writers, run, save, pro
         fresh = tasks.map((spec, i) => {
           const number = entries.length + i + 1;
           const taskFile = `${String(number).padStart(2, '0')}-task.md`;
-          const context = `${String(spec.context ?? '').trim()}\n\nParent step ${step.number}: ${step.title}\nOriginal acceptance criteria for all tasks together: ${step.doneWhen}` +
+          const context = `${String(spec.context ?? '').trim()}\n\nParent step ${step.number}: ${step.title}` +
             (dependencies.length && i === tasks.length - 1 ? `\nConfirm installation of these package-managed paths without writing them directly: ${dependencies.join(', ')}.` : '') +
-            (i === tasks.length - 1 ? '\nVerify the original acceptance criteria against all completed work before passing this final ticket.' : '');
-          const type = ticketType(spec);
+            (i === tasks.length - 1 ? `\nOriginal acceptance criteria for all tasks together: ${step.doneWhen}\nVerify the original acceptance criteria against all completed work before passing this final ticket.`
+              : '\nReview only this ticket. The final ticket checks the combined outcome.');
+          const type = ticketType(spec) ?? (step.type === 'scaffold' && spec.files?.length ? 'scaffold' : 'implementation');
           const verify = ticketVerify(spec, type);
           // The final ticket must carry every original review; add any it left out rather than retry.
           const review = i === tasks.length - 1 ? withReviews(spec.review, step.reviews) : spec.review;
@@ -433,10 +434,13 @@ export async function createAtomicPlan({ dir, executors, writers, run, save, pro
               replacements.some((task) => !task || typeof task !== 'object' || Array.isArray(task))) {
             return { problems: [`${item.file} could not be repaired with valid replacement tickets.`] };
           }
+          // Do not copy the generated final-parent review instructions onto
+          // every child of a split. Re-attach combined acceptance only once.
+          const sourceContext = String(tasks[i].context ?? '').trim();
           const scoped = replacements.map((replacement) => ({
             ...replacement,
-            context: `${String(replacement.context ?? '').trim()}\n\nOriginal ticket context (reference; do only this ticket's portion): ${item.step.context}\n` +
-              `Original ticket acceptance across the replacement tickets: ${item.step.doneWhen}`,
+            type: ticketType(replacement) ?? (item.step.type === 'scaffold' ? 'scaffold' : undefined),
+            context: `${String(replacement.context ?? '').trim()}\n\nOriginal ticket context (reference; do only this ticket's portion): ${sourceContext}`,
           }));
           const inspectingExisting = canInspectExisting && scoped.length === 1 &&
             String(scoped[0].type ?? '').trim().toLowerCase() === 'verification' &&
@@ -452,9 +456,10 @@ export async function createAtomicPlan({ dir, executors, writers, run, save, pro
               verify: item.step.verify,
               doneWhen: item.step.doneWhen,
               context: `After all replacement tickets for "${item.step.title}" complete, run the retained original Verify command and check the original acceptance criteria.\n` +
-                `Inspect the completed deliverables without rewriting them: ${item.step.files.join(', ')}.\n\n${item.step.context}`,
+                `Inspect the completed deliverables without rewriting them: ${item.step.files.join(', ')}.\n\n${sourceContext}`,
             });
           }
+          scoped.at(-1).context += `\nOriginal ticket acceptance across the replacement tickets: ${item.step.doneWhen}`;
           const candidate = [...tasks.slice(0, i), ...scoped, ...tasks.slice(i + 1)];
           const parsed = evaluate(candidate, 99 - entries.length).fresh;
           for (let offset = 0; offset < scoped.length && parsed; offset++) {
@@ -507,7 +512,7 @@ export async function createAtomicPlan({ dir, executors, writers, run, save, pro
             review: item.step.reviews.join(', ') || 'none',
             files: chunk,
             verify: '',
-            doneWhen: `${chunk.join(' and ')} ${chunk.length > 1 ? 'are' : 'is'} created as required by: ${item.step.doneWhen}`,
+            doneWhen: `${chunk.join(' and ')} ${chunk.length > 1 ? 'are' : 'is'} created with the structure required for these paths.`,
             context: `Create only ${chunk.join(' and ')}.`,
           })));
           if (!fallback.problems.length) {
@@ -567,6 +572,9 @@ export async function runAtomicPlan(options) {
       })),
     };
   };
+  // Only the final child owns combined acceptance. Its predecessors have
+  // already passed by the time the sequential runner reaches that review.
+  const parentReviews = new Map();
   const syncParents = async () => {
     const [parent, children] = await Promise.all([readPlan(dir), readPlan(atomicDir)]);
     let overview = parent.overviewText;
@@ -574,6 +582,11 @@ export async function runAtomicPlan(options) {
       const childrenOfStep = children.steps.filter((child) =>
         Number(child.text.match(/^Parent step:\s*(\d+)\s*$/m)?.[1]) === item.step.number);
       if (!childrenOfStep.length) throw new Error(`Plan step ${item.step.number} has no atomic tickets.`);
+      const last = childrenOfStep.at(-1).step;
+      parentReviews.set(last.number, {
+        required: item.step.files.filter((name) => !isDependencyPath(name)),
+        previous: childrenOfStep.slice(0, -1).map(({ step }) => step),
+      });
       if (childrenOfStep.every((child) => child.step.status === 'done')) {
         if (item.step.status !== 'done') {
           let text = setField(item.text, 'Status', 'done');
@@ -589,7 +602,8 @@ export async function runAtomicPlan(options) {
   };
   await syncParents();
   const result = await runPlan({
-    ...options, dir: atomicDir, run: runAtomicAgent, saveFile: saveAtomic, onStepCompleted: syncParents,
+    ...options, parentReviews, workDir: options.workDir ?? path.dirname(dir),
+    dir: atomicDir, run: runAtomicAgent, saveFile: saveAtomic, onStepCompleted: syncParents,
     skipPreparation: true, pauseOnIncompleteReview: true,
   });
   await syncParents();

@@ -294,13 +294,34 @@ is kept; `Review: design` uses the independent design QA agent. If other validat
 problems remain, the planner receives an explicit repair request that preserves the
 existing goal, step order and completed work rather than replacing the plan.
 
-1. Atomic tickets proceed directly to their executor and reviewer; tech-lead investigation is used for failures and escalations, not routine task transitions. For existing legacy plans, the tech lead prepares each unfinished step and searches for solutions without moving its ticket to the escalation lane. A search attempt is always required for tech-lead research. Initial preparation of a file-free conceptual step (no `Files`, no open bugs, no failed earlier attempt) works from the supplied context and needs no file inspection; a step that saves files needs a look at its files or the working folder. Bug investigation (open bugs, a failed earlier attempt, ticket reviews and escalations) must inspect affected files; for a file-free step, reading its step file or relevant QA ticket in `planning/` counts. Missing evidence gets one retry naming exactly what is missing, then an explicit failure that lists the missing evidence and search outcome. Unsuccessful searches are reported, not presented as verified research. Tech-lead ticket reviews and escalations cannot write plan files.
-2. QA checks the task and reports each bug as `Bug: [critical|blocking|high|medium|low] <file/location, problem, suggested fix>`. The runner creates a Markdown ticket and keeps the QA bug log alongside the task execution plan. Existing logged bugs are converted to tickets when the plan next runs.
-3. The tech lead reviews the tickets and saves implementation and verification guidance on them. Ready critical/blocking tickets go to the developer, then QA verifies each attempted ticket. A code ticket stays open without an explicit QA `Ticket: BUG-N FIXED` and a successful recorded test command. Other tickets remain open for later; they are also reviewed by the tech lead.
-4. Each executor run has a file-write budget of the step's listed files plus two additional writes; exceeding it stops further tool use in that invocation. The runner records that interruption and retries the unfinished local work before QA, preserving saved files and using the existing recovery/time limits. It is not a user dependency. If an executor returns no final text after recorded file or command activity, the runner checks required deliverables and passes the actual evidence to review rather than assuming success or discarding the work. File-free conceptual steps still require their response as the deliverable.
-5. Each run has at most two normal execution attempts, one dedicated developer fix and two tech-lead escalations. Unchanged deliverables trigger an early researched escalation; five repeated identical blocking findings also pause recovery even if documents keep changing. The execution plan's `run-state.json` persists artifact fingerprints, findings, and a shared budget of eight executor attempts and ten minutes of agent execution for a task and its replacements. Preparation, review, research and escalation also consume time; interrupted calls retain their elapsed time on restart. Atomic tasks also record files successfully saved before a timeout so a resumed task can reuse them. An executor that times out (per-call deadline or no model or tool progress) is not simply paused: the scrum master breaks the remaining work into smaller pieces and the developer resumes with the first unfinished piece, once per step. A second timeout on the same step pauses it. A user cancellation still just pauses the step. Repeating `proceed`, changing instructions or splitting a task does not reset the budget.
-6. When recovery fails, the scrum master uses the failure and technical guidance to suggest a breakdown, then the planner can reassess once and propose a rewrite or a split into 2–4 smaller steps using the remaining shared budget. If that budget is exhausted, a **one-time** additional shared allowance of eight attempts and ten minutes lets the tech lead investigate, the scrum master break down the blocker, and the planner propose a split. The original counters are retained, and coordination and all replacement steps share the additional allowance. The runner validates capabilities and required deliverables, renumbers later records, and carries open findings into replacement context; old tickets become `superseded`. If coordination fails, is interrupted, or exhausts its allowance, it stops explicitly rather than looping. Incomplete atomic reviews and genuine external prerequisites are not replanned.
-7. Each agent receives its step file, including context handed on from earlier steps and links to deferred bugs.
+### How a ticket moves through development and QA
+
+1. Scrum gives each ticket a local acceptance criterion. For example, one scaffold ticket can create
+   `src/` and `public/`, another can add an `index.html` with a named application container, and a feature
+   ticket can implement an interaction with an observable result. The final ticket checks the original
+   combined outcome. The runner rechecks earlier paths and stops acceptance if a required parent
+   deliverable has disappeared or changed from a directory to a file or vice versa.
+2. The executor receives the current ticket, its acceptance criterion, and any incoming handoff.
+   The runner checks saved files, directories and the exact required `Verify` command before QA.
+   A ticket stays in progress until its reviews pass. This status has no bearing on the evidence.
+3. QA receives filesystem observations and recorded checks. Each step's Markdown review preserves
+   the evidence for the UI and the planner. The runner gives QA one correction turn if it overlooks
+   the supplied evidence. An incomplete review keeps the work saved and unaccepted.
+4. An observed unmet requirement goes back to the developer as `Bug: [blocking] ...` or
+   `Bug: [critical] ...`. QA verifies the correction and explicitly reports `Ticket: BUG-N FIXED`
+   before the runner closes the bug. Unmet requirements stay on the current ticket.
+5. When the current work passes, QA can return `GOOD` with a line such as
+   `Follow-up: [low] README.md, document the public folder, check the example path.`
+   The runner records it in the existing bug log and an open `BUG-N.md` ticket. High, medium and
+   low priorities are non-blocking. The next ticket receives the reference. These follow-ups remain
+   backlog items until separately addressed.
+6. Accepted tickets stay done on resume. A parent is done only when all its tickets pass.
+
+Each execution allows two more writes than the number of listed paths. Each task has an initial
+execution and a direct correction. A persistent developer defect can get one tech-lead diagnosis
+and one final correction. On timeout Scrum can break the remaining work into smaller pieces once.
+The runner saves partial writes, fingerprints and the shared ten-minute agent time budget in
+`run-state.json`. Repeating `proceed` does not reset the budget.
 
 Tickets are named `BUG-N.md` and contain `Priority`, `Status`, `Step`, `Assigned`, `Blocked by`,
 `Finding`, and `Technical review`. The MVP assigns QA bugs to `developer`. Dependencies default to
@@ -324,7 +345,7 @@ Markdown, plain-text, HTML, CSS, common text data formats, JavaScript, TypeScrip
 This includes verification of existing documents. Truncated previews, assets and bug fixes still
 require reviewer inspection. QA findings and explicit test requirements follow the same rules either way.
 `Type: scaffold` creates initial files or folders for later work. The runner records `node --check`
-for each listed JavaScript file; QA checks this task's acceptance criteria without demanding features
+for each listed JavaScript file and uses Python 3 to compile listed Python files without executing them or writing bytecode. QA checks this task's acceptance criteria without demanding features
 assigned to later tickets. Syntax and file existence do not prove browser loading or initialization.
 If the scaffold promises runtime behavior, specify a supported `Verify` command that exercises it,
 or have QA run a recorded behavioral test; QA must judge whether the check actually covers the
@@ -342,26 +363,10 @@ In coordinated runs, missing reviewer investigation or test execution produces `
 not a developer bug. For atomic tasks the runner saves a pending-review checkpoint and keeps the
 TASK ticket with the reviewer. `proceed` retries review of unchanged work without rerunning the
 executor, escalating to the tech lead or rewriting the plan. The shared time limit still applies.
-For legacy plans the runner hands the TASK ticket to the tech lead for one persisted recovery
-attempt, then retries review of the same saved work with the
-lead's guidance without executing the developer again. If review still cannot finish, the scrum
-master and planner receive the saved artifacts and unresolved requirements for a rewrite or split
-into tracked follow-up tasks. Recovery guidance is advisory: the original Context, Done when and
-required files remain authoritative, and optional restructuring, migrations and build tooling
-are not new acceptance criteria. Scrum and planner group related checks into 2–4 tasks rather than
-one task per check. The runner rejects oversized proposals without truncating them, reports all
-validation errors on the correction retry, and retains the exact final rejection reasons in the
-step reviews, TASK notes and run state. Review-recovery replacements cannot introduce required
-deliverables outside the original paths or saved artifacts; original reviews and explicit
-verification commands must remain represented. Saved work remains unaccepted until verified; replacement context
-preserves it and requires reuse rather than restarting completed implementation. If coordination
-fails, the checkpoint remains available for `proceed` to retry review; repeating it does not reset
-the recovery limits. Incomplete execution
-and exhausted time allowances pause as `execution_incomplete` and `budget_exhausted`; real product
-defects and external prerequisites remain distinct. QA and design QA must inspect affected files;
-local evidence is sufficient without web research. The tech lead must inspect files and attempt
-solution research when reviewing tickets and escalations. Search outages are explicitly distinguished
-from successful research.
+The runner allows one explicit resume of an unchanged pending review. A missing credential,
+decision, user input or unavailable service is a separate external dependency. Neither a missing
+review nor an external dependency triggers automatic replanning.
+
 Executor and reviewer prompts exclude historical Result, Reviews and Bugs sections while retaining
 incoming handoffs. The current Context and Done when override handoff suggestions; the planner must
 hand on verified information without replacing the next step's task.
@@ -375,8 +380,7 @@ tasks the runner's on-disk checks supply QA inspection evidence, including on re
 the work and any required `Verify` command must still pass.
 A plan cannot list the same path as a file in one step and a folder in another, and `Files` only names
 paths that must exist afterwards, so never list a path a step removes. Agents run tool calls one at a
-time, so a dependent sequence such as "remove, then create" is not raced, and planner reassessment
-is given the current on-disk state of the step's `Files` so it does not act on a stale diagnosis.
+time, so dependent operations run in order.
 Asset steps should list concrete file paths under `Files`;
 `Files: none` does not excuse failing to create required deliverables. Existing plan validation
 problems get one automatic planner repair before execution, preserving completed work.

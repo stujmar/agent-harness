@@ -172,11 +172,13 @@ function timeoutSplitPrompt({ file, text, error, saved }) {
 
 function executorPrompt({ goal, file, step, text, feedback, guidance, breakdown, tickets = [] }) {
   return [
+    `CURRENT TASK: Step ${step.number}: ${step.title} (${step.type})`,
+    `Acceptance: ${step.doneWhen}`,
     'Complete only the current task. Preserve accepted work.',
     `Goal of the plan: ${goal}`,
     `Your step instructions (${PLAN_DIR}/${file}), including incoming handoff context:\n${clip(stepInstructions(text), MAX_STEP_CHARS)}`,
-    feedback ? `The reviewers did not pass your last attempt. Their notes:\n${clip(feedback, MAX_FEEDBACK_CHARS)}` : '',
-    breakdown ? `Scrum split this step after a timeout. Complete only the first unfinished piece now; reuse saved files and do not redo finished work. Later pieces wait for later attempts:\n${clip(breakdown, MAX_FEEDBACK_CHARS)}` : '',
+    feedback ? `Outstanding work and evidence from the last attempt:\n${clip(feedback, MAX_FEEDBACK_CHARS)}` : '',
+    breakdown ? `Scrum split this step after a timeout. Start with the first unfinished piece. Reuse saved files and work through the remaining pieces in order. The original acceptance criteria still apply:\n${clip(breakdown, MAX_FEEDBACK_CHARS)}` : '',
     guidance ? `Technical lead guidance (advisory; the current step remains authoritative):\n${clip(guidance, MAX_FEEDBACK_CHARS)}` : '',
     step.type === 'decision'
       ? 'This is a decision deliverable, not environment setup. Save one consistent decision and rationale in the listed document. Do not install/configure the selected technology or claim runtime verification.'
@@ -235,16 +237,25 @@ async function filesSection(workDir, files) {
   return { documents, filesText: parts.length ? `Project files as they are on disk now:\n\n${parts.join('\n\n')}` : '' };
 }
 
-function reviewPrompt({ kind, goal, file, step, text, output, filesText, executorCommands, tickets = [], guidance = '', followups = '' }) {
+// A step stays in progress until all reviewers sign off. Its bookkeeping and
+// previous verdicts are not inputs to a fresh acceptance decision.
+function reviewInstructions(text) {
+  return stepInstructions(text).replace(/^Status:[^\n]*\n/im, '');
+}
+
+function reviewPrompt({ evidence, kind, goal, file, step, text, output, filesText, executorCommands, tickets = [], guidance = '', followups = '' }) {
   const scaffold = step.type === 'scaffold';
   const ask = [
     'Check only the current Done when and Context. Check parent acceptance across all work only on the final ticket when instructed.',
     'First line exactly GOOD, NEEDS WORK or BLOCKED. GOOD means all required checks passed. Optional suggestions never block.',
+    step.agent === 'developer' ? 'When all requirements pass, use GOOD with Follow-up: [low] <location, change and check> for optional improvements. Use high, medium or low. Do not duplicate planned work or defer unmet requirements.' : '',
     'For observed defects use NEEDS WORK and one Bug: [blocking] line per unmet requirement with location, expected vs observed result and a recheck. Use [critical] for severe failures. Reuse unchanged findings.',
     'Missing review evidence: BLOCKED and Review incomplete: <check and reason>. External prerequisite: BLOCKED and Dependency: [credential|decision|input|service] <specific need>. Never file bugs for reviewer problems.',
     kind === 'qa' ? 'Use recorded test results. Never edit the implementation.' : 'Judge the saved design or the supplied response for a file-free design. Do not modify it.',
   ].join(' ');
-  const look = filesText ? 'The files are below; read any other file you need with read_file.' : 'Read any file it names with read_file.';
+  const look = step.files.length && step.files.every(isDirectoryDeliverable) && !filesText
+    ? 'Use the runner directory checks for existence. Use list_files only if contents are required.'
+    : filesText ? 'The files are below; read any other file you need with read_file.' : 'Read any file it names with read_file.';
   const todo = kind === 'qa'
     ? scaffold
       ? `${look} Review only this scaffold against its acceptance criteria. Syntax checks do not prove browser loading or initialization. Require recorded runtime checks for any behavior promised by this task; do not require features assigned to later tickets.`
@@ -252,6 +263,7 @@ function reviewPrompt({ kind, goal, file, step, text, output, filesText, executo
     : look;
   return [
     ask,
+    evidence,
     `Goal of the plan: ${goal}`,
     `Step ${step.number}: ${step.title}`,
     step.doneWhen ? `Done when: ${step.doneWhen}` : '',
@@ -259,14 +271,17 @@ function reviewPrompt({ kind, goal, file, step, text, output, filesText, executo
       ? 'Review this as a saved decision and rationale. Check consistency with the plan and handoff; installation, runtime setup and implementation tests belong to later steps. Tests: not applicable is appropriate for this document.'
       : '',
     scaffold
-      ? 'This is an initial scaffold, not the finished application. The runner checks syntax of listed JavaScript files. Check each current-task requirement, including any required runtime or browser smoke check; never claim syntax alone proves it. Tests for future functionality belong to later tickets.'
+      ? 'This is an initial scaffold, not the finished application. The runner checks syntax of listed JavaScript and Python files. Check each current-task requirement, including any required runtime or browser smoke check; never claim syntax alone proves it. Tests for future functionality belong to later tickets.'
       : '',
     step.type === 'feature' ? 'This task implements behavior: verify its acceptance criteria with focused, recorded behavioral tests.' : '',
     followups ? `Later tasks (not requirements of this task):\n${followups}` : '',
     step.files.length ? `Files it should have saved: ${step.files.join(', ')}` : '',
-    `Step instructions and incoming hand-off context (${PLAN_DIR}/${file}, a planning record, not the completed deliverable):\n${clip(stepInstructions(text), MAX_STEP_CHARS)}`,
+    `Step instructions and incoming hand-off context (${PLAN_DIR}/${file}, a planning record, not the completed deliverable):\n${clip(reviewInstructions(text), MAX_STEP_CHARS)}`,
+    kind === 'design' && !step.files.length && !filesText
+      ? 'The reply below is the design deliverable. Do not ask the user to confirm prior approval. Check the decisions against the current criteria.'
+      : '',
     `What the agent replied:\n${clip(output, MAX_OUTPUT_CHARS)}`,
-    `Recorded executor command results (not claims in its reply):\n${renderRuns(executorCommands)}`,
+    executorCommands.length ? `Recorded executor command results (not claims in its reply):\n${renderRuns(executorCommands)}` : '',
     kind === 'qa' && step.verify
       ? `Required check: ${step.verify}. Explain what the recorded result proves. Inspect any acceptance criteria it does not cover.`
       : '',
@@ -286,23 +301,49 @@ const commandFailed = (c) => c.timedOut || c.signal || c.exitCode !== 0;
 const ticketReports = (text, id) => [...text.matchAll(new RegExp(`^Ticket: BUG-${id} (FIXED|OPEN)\\s*$`, 'gim'))]
   .map((match) => match[1].toUpperCase());
 
+// Re-stat earlier outputs at the combined review. Previous acceptance is
+// evidence of history, not a guarantee that later edits preserved the files.
+async function inspectParent(workDir, parent) {
+  if (!parent) return { prior: [], missing: [] };
+  const prior = [];
+  const missing = [];
+  for (const task of parent.previous) {
+    const paths = [];
+    for (const name of task.files) {
+      const stat = (await workspaceEntry(workDir, name))?.stat;
+      const present = isDirectoryDeliverable(name) ? stat?.isDirectory() : stat?.isFile();
+      if (!present && parent.required.includes(name)) missing.push(name);
+      paths.push(`${name} (${present ? 'present' : 'missing or wrong type'})`);
+    }
+    prior.push(`TASK-${task.number}: ${task.doneWhen} — ${paths.join(', ') || 'no files'}` +
+      (task.verify ? `; previously passed: ${task.verify}` : ''));
+  }
+  return { prior, missing: [...new Set(missing)] };
+}
+
 // Runs the step's reviews in order. Resolves with each review and the overall verdict:
 // BLOCKED if any review says so, else NEEDS WORK if any does, else GOOD (also when none were asked for).
-async function reviewStep({ run, goal, file, step, text: stepText, output, workDir, files, checkedDirectories, requireTests, executorCommands, tickets = [], coordinators = false, guidance = '', followups = '' }) {
+async function reviewStep({ run, goal, file, step, text: stepText, output, workDir, files, prior, requireTests, executorCommands, tickets = [], coordinators = false, guidance = '', followups = '' }) {
   const reviews = [];
   const deliverables = [...new Set([...files, ...step.files])];
   const scaffold = step.type === 'scaffold';
   const scaffoldChecks = [];
   if (scaffold) {
-    for (const name of step.files.filter((file) => /\.(?:cjs|mjs|js)$/i.test(file))) {
+    for (const name of step.files.filter((file) => /\.(?:cjs|mjs|js|py)$/i.test(file))) {
       const entry = await workspaceEntry(workDir, name);
       if (!entry?.stat.isFile()) {
         const error = `Scaffold file ${name} is missing or is not a regular file.`;
         return { reviews: [{ kind: 'qa', label: 'QA', text: `BLOCKED\n${error}`, verdict: 'BLOCKED', effectiveVerdict: 'BLOCKED', commands: [], findings: [], error, outcome: 'review_incomplete' }], verdict: 'BLOCKED' };
       }
+      const python = /\.py$/i.test(name);
+      // Compile without importing the program or writing __pycache__ in the project.
+      const argv = python
+        ? ['python3', '-I', '-c', 'import sys; p=sys.argv[1]; compile(open(p,"rb").read(),p,"exec")', entry.abs]
+        : [process.execPath, '--check', entry.abs];
+      const command = python ? `python3 compile() ${name}` : `node --check ${name}`;
       try {
-        const result = await runCommand({ argv: [process.execPath, '--check', entry.abs], cwd: workDir, timeoutMs: 15000 });
-        scaffoldChecks.push({ command: `node --check ${name}`, folder: '.', ...result });
+        const result = await runCommand({ argv, cwd: workDir, timeoutMs: 15000 });
+        scaffoldChecks.push({ command, folder: '.', ...result });
       } catch (error) {
         const message = `Could not check scaffold syntax: ${error.message}`;
         return { reviews: [{ kind: 'qa', label: 'QA', text: `BLOCKED\n${message}`, verdict: 'BLOCKED', effectiveVerdict: 'BLOCKED', commands: [], findings: [], error: message, outcome: 'review_incomplete' }], verdict: 'BLOCKED' };
@@ -313,10 +354,14 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
         return { reviews: [{ kind: 'qa', label: 'QA', text: `BLOCKED\n${error}`, verdict: 'BLOCKED', effectiveVerdict: 'BLOCKED', commands: scaffoldChecks, findings: [], error, outcome: 'review_incomplete' }], verdict: 'BLOCKED' };
       }
       if (check.exitCode !== 0) {
-        const finding = `${name}: JavaScript syntax check failed: ${check.output.trim() || 'no diagnostic output'}`;
+        const finding = `${name}: ${python ? 'Python' : 'JavaScript'} syntax check failed: ${check.output.trim() || 'no diagnostic output'}`;
         return { reviews: [{ kind: 'qa', label: 'QA', text: `NEEDS WORK\nBug: [blocking] ${finding}`, verdict: 'NEEDS WORK', effectiveVerdict: 'NEEDS WORK', commands: scaffoldChecks, findings: [{ priority: 'blocking', finding }], outcome: 'product_defect' }], verdict: 'NEEDS WORK' };
       }
     }
+  }
+  const checkedDirectories = [];
+  for (const name of deliverables.filter(isDirectoryDeliverable)) {
+    if ((await workspaceEntry(workDir, name))?.stat.isDirectory()) checkedDirectories.push(name);
   }
   const { filesText, documents } = await filesSection(workDir, deliverables.filter((name) => !isDirectoryDeliverable(name)));
   // The execution gate checks the exact Verify command and its result before review.
@@ -333,13 +378,20 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
     deliverables.every((name) => checkedDirectories.includes(name) || checkedFiles.includes(name));
   const existenceCriterion = /^(?:the |a |an )?(?:new |empty )?(?:[a-z0-9_./-]+(?:\s+files?)?|files?(?:\s+[a-z0-9_./-]+)?)\s+(?:exists?(?:\s+in\s+the\s+project\s+directory)?|(?:is|are)\s+(?:created|present|in place))(?:\s+and\s+(?:exists?(?:\s+in\s+the\s+project\s+directory)?|(?:is\s+)?placed\s+in\s+the\s+project\s+structure))?\.?$/i.test(step.doneWhen.trim());
   const fileEvidence = checkedFiles.length
-    ? `\nRunner filesystem inspection: confirmed these paths are regular files: ${checkedFiles.join(', ')}. ` +
+    ? `Runner filesystem inspection: confirmed these paths are regular files: ${checkedFiles.join(', ')}. ` +
       'Existence alone does not establish file contents or behavior.'
     : '';
   const directoryEvidence = checkedDirectories.length
-    ? `\nRunner filesystem inspection: confirmed these paths are directories: ${checkedDirectories.join(', ')}. ` +
+    ? `Runner filesystem inspection: confirmed these paths are directories: ${checkedDirectories.join(', ')}. ` +
       'Use list_files, not read_file, if you need to inspect their contents.'
     : '';
+  const evidence = [
+    'Runner evidence for this review. The runner updates status after acceptance.',
+    directoryEvidence, fileEvidence,
+    verifiedCommand ? `Required Verify result:\n${renderRuns([verifiedCommand])}` : '',
+    scaffoldChecks.length ? `Structure checks only:\n${renderRuns(scaffoldChecks)}` : '',
+    prior.length ? `Previously accepted tickets for this parent. Paths were rechecked now. Inspect contents or rerun checks as needed for combined acceptance:\n${prior.join('\n')}` : '',
+  ].filter(Boolean).join('\n');
   const assets = await referencedAssets(workDir, deliverables);
   const kinds = [...step.reviews];
   if (coordinators && tickets.length && !kinds.includes('qa')) kinds.unshift('qa');
@@ -351,23 +403,29 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
       : '';
     let inspection = '';
     if (kind === 'qa' && runnerInspected && documents.size) {
-      inspection = '\nReview the complete files above directly. No duplicate read_file call is required. For static markup or styling alone, Tests: not applicable is appropriate unless the task requires tests.';
+      inspection = '\nReview the complete files supplied directly. No duplicate read_file call is required. For static markup or styling alone, Tests: not applicable is appropriate unless the task requires tests.';
     } else if (kind === 'qa' && runnerInspected && !deliverables.length) {
-      inspection = '\nThe recorded successful Verify command is inspection evidence; no duplicate step-file read is required. Check whether its output proves every current requirement.\n' +
-        renderRuns([verifiedCommand]);
+      inspection = '\nThe recorded successful Verify command is inspection evidence; no duplicate step-file read is required. Check whether its output proves every current requirement.';
     } else if (coordinators && !runnerInspected && deliverables.length) {
       inspection = '\nBefore your verdict, inspect the affected project files with read_file, search_files or validate_assets. The preview alone is not sufficient.';
     }
-    if (kind === 'qa' && existenceEvidence && existenceCriterion && step.type !== 'feature' && !assets.length) {
+    const allowExistenceOnly = kind === 'qa' && existenceEvidence && existenceCriterion && step.type !== 'feature' && !assets.length;
+    if (allowExistenceOnly) {
       inspection += '\nIf the only current requirement is that the listed paths exist, the runner filesystem inspection is sufficient; include exactly "Evidence: existence only" on its own line. Never use this for content, behavior, or other requirements.';
     }
-    const prompt = reviewPrompt({ kind, goal, file, step, text: stepText, output, filesText, executorCommands: [...executorCommands, ...scaffoldChecks], tickets, guidance, followups }) + directoryEvidence + fileEvidence + inspection + assetPrompt;
     const codeFiles = deliverables.some((file) => CODE_PATH.test(file));
     const scaffoldBehavior = scaffold && !step.verify &&
       /\b(?:loads?|loaded|initiali[sz](?:e[sd]?|ing|ation)|executes?|runs?|renders?|responds?|logs?)\b/i.test(step.doneWhen);
     const needsTests = kind === 'qa' && requireTests && !['decision', 'verification'].includes(step.type) &&
       (step.type === 'feature' || (!scaffold && (codeFiles || tickets.some((t) => CODE_PATH.test(t.text)))) ||
         scaffoldBehavior || /\b(?:tested|tests?)\b/i.test(step.doneWhen));
+    if (needsTests && !allowExistenceOnly) {
+      inspection += '\nQA must run focused behavioral tests with run_command and record a nonzero passing result. Report a specific failing cause as a blocking Bug.';
+    }
+    const prompt = reviewPrompt({
+      evidence, kind, goal, file, step, text: stepText, output, filesText, tickets, guidance, followups,
+      executorCommands: executorCommands.filter((c) => c !== verifiedCommand),
+    }) + inspection + assetPrompt;
     const inspections = [];
     const commands = [];
     let text = '', error = '', correction = '';
@@ -378,7 +436,15 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
       inspections.push(...(reply.inspections ?? []));
       commands.push(...(reply.commands ?? []));
       error = reply.error || text.match(/^\s*Review incomplete:\s*(.+)$/im)?.[1] || '';
-      if (error) break;
+      if (error) {
+        // Reuse the single correction turn for a reviewer who overlooked evidence.
+        // Never turn a missing check into an automatic pass or rerun the developer.
+        if (turn || reply.error || kind !== 'qa' || !runnerInspected || /^\s*Dependency:/im.test(text)) break;
+        correction = `\n\nRecheck the saved work once. You reported: ${clip(error, 600)}\n${evidence}\n` +
+          'Use these observations directly. Inspect any remaining requirement with your tools. If still unverified, report Review incomplete with the precise missing check.\n' +
+          (commands.length ? renderRuns(commands) : '');
+        continue;
+      }
       const verdict = verdictOf(text);
       const parsed = qaFindings(text, verdict, commands);
       if (parsed.external) break;
@@ -396,11 +462,10 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
       if (verdict === 'GOOD' && /^\s*Tests:.*\b[1-9]\d*\s+failed\b/im.test(text)) {
         missing.push('resolve the contradictory failed test count before declaring GOOD');
       }
-      if (/^\s*(?:[-*]\s*)?Bug:\s*\[[^\]]+\]\s*[^,\n]+,\s*<?problem>?,\s*<?suggested fix>?\.?\s*$/im.test(text)) {
-        missing.push('replace placeholder findings with observed evidence');
+      if (/^\s*(?:[-*]\s*)?(?:Bug|Follow[- ]up):\s*\[[^\]]+\]\s*[^,\n]+,\s*<?problem>?,\s*<?suggested fix>?\.?\s*$/im.test(text)) {
+        missing.push('replace placeholder Bug findings with observed evidence');
       }
-      const existenceOnly = kind === 'qa' && existenceEvidence && existenceCriterion && !assets.length &&
-        step.type !== 'feature' && !scaffoldBehavior && !/\b(?:tested|tests?)\b/i.test(step.doneWhen) &&
+      const existenceOnly = allowExistenceOnly && !scaffoldBehavior && !/\b(?:tested|tests?)\b/i.test(step.doneWhen) &&
         /^\s*Evidence: existence only\s*$/im.test(text);
       const inspected = (kind === 'qa' && (runnerInspected || existenceOnly)) || inspections.some((entry) =>
         typeof entry.path === 'string' && (ISSUE_INSPECTION_TOOLS.includes(entry.tool) ||
@@ -417,7 +482,10 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
       }
       const defect = parsed.explicit && parsed.findings.some(isUrgent);
       if (kind === 'qa' && !defect) {
-        if (needsTests && !existenceOnly && !commands.some(ranTests)) missing.push('record a nonzero passing behavioral test run or identify the observed failure');
+        if (needsTests && !existenceOnly && !commands.some(ranTests)) {
+          const reason = commands.some(isTestCommand) ? 'no nonzero passing test run was recorded' : 'no tests were run';
+          missing.push(`${reason}; record a nonzero passing behavioral test run or report the observed failure`);
+        }
         if (commands.some(commandFailed)) missing.push('explain the failed command with an observed blocker or report Review incomplete');
         if (!needsTests && !commands.length && tickets.length && !/Tests:\s*not applicable/i.test(text)) {
           missing.push('report Tests: not applicable with a reason for a non-executable correction');
@@ -428,8 +496,8 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
         }
       }
       if (!missing.length) break;
-      error = `Review lacks evidence: ${missing.join('; ')}.`;
-      correction = `\n\n${error} Correct the review once, preserving valid evidence. Do not modify the product.\nPrevious review:\n${clip(text, MAX_FEEDBACK_CHARS)}\n${renderRuns(commands)}`;
+      error = `Evidence missing: ${missing.join('; ')}.`;
+      correction = `\n\n${error} Correct the review once, preserving valid evidence. Do not modify the product.\nPrevious review:\n${clip(text, MAX_FEEDBACK_CHARS)}\n${commands.length ? renderRuns(commands) : ''}`;
     }
     if (error) text = `BLOCKED\nReview incomplete: ${error}`;
     if (kind === 'qa') commands.push(...scaffoldChecks);
@@ -438,6 +506,8 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
     const effectiveVerdict = error || external ? 'BLOCKED' : findings.some(isUrgent) ? 'NEEDS WORK' : 'GOOD';
     reviews.push({
       kind, label, text, verdict, effectiveVerdict, commands, findings, error, needsTests,
+      evidence: kind === kinds[0] ? [directoryEvidence, fileEvidence, ...prior].filter(Boolean).join('\n').trim() : '',
+      verification: kind === kinds[0] ? verifiedCommand : null,
       outcome: error ? 'review_incomplete' : external ? 'external_dependency' : findings.some(isUrgent) ? 'product_defect' : 'accepted',
     });
     if (effectiveVerdict === 'BLOCKED' || (kind === 'qa' && findings.some(isUrgent) && !(coordinators && assets.length))) break;
@@ -494,10 +564,12 @@ function renderRuns(commands) {
 export function renderReviews(reviews) {
   if (reviews.length === 0) return 'No review was asked for.';
   return reviews
-    .map(({ kind, label, verdict, effectiveVerdict, text, commands }) => [
+    .map(({ kind, label, verdict, effectiveVerdict, text, commands, evidence, verification }) => [
       `### ${label}: ${verdict}${effectiveVerdict === 'GOOD' && verdict !== 'GOOD' ? ' (non-blocking; proceeding)' : ''}`,
       clip(text.trim(), MAX_REVIEW_CHARS),
-      kind === 'qa' ? renderRuns(commands) : '',
+      evidence,
+      verification ? `Required Verify result:\n${renderRuns([verification])}` : '',
+      kind === 'qa' && commands.length ? renderRuns(commands) : '',
     ].filter(Boolean).join('\n\n'))
     .join('\n\n');
 }
@@ -1097,7 +1169,7 @@ export async function runPlan(options) {
         }
         const timedOut = Boolean(reply.timedOut);
         history.outcome = activeBudget.elapsedMs >= stepTimeoutMs ? 'budget_exhausted' : timedOut ? 'timed_out' : 'execution_incomplete';
-        history.feedback = [history.feedback, reply.error, saved.size ? `Saved before interruption: ${[...saved].join(', ')}.` : ''].filter(Boolean).join('\n');
+        history.feedback = [history.feedback, reply.error, saved.size ? `The previous execution was interrupted after saving: ${[...saved].join(', ')}. Inspect and reuse those paths; finish the remaining work.` : ''].filter(Boolean).join('\n');
         await updateTask({ status: 'blocked' });
         await save(file, setSection(setField(text, 'Status', 'blocked'), 'Result', `Execution could not finish: ${reply.error}`), 'scrum-master');
         await persistState();
@@ -1125,7 +1197,8 @@ export async function runPlan(options) {
         else missingDirectories.push(folder);
         if (entry && !entry.stat.isDirectory()) blockedDirectories.push(folder.replace(/[\\/]+$/, ''));
       }
-      const missing = [...missingFiles, ...missingDirectories];
+      const { prior, missing: lostPaths } = await inspectParent(workDir, options.parentReviews?.get(step.number));
+      const missing = [...missingFiles, ...missingDirectories, ...lostPaths];
       const requiredRun = step.verify && reply.commands.filter((c) => sameCommand(c.command, step.verify)).at(-1);
       const emptyTestRun = requiredRun && isTestCommand(requiredRun) && !commandFailed(requiredRun) && !ranTests(requiredRun);
       if (reply.writeLimitExceeded) {
@@ -1142,9 +1215,10 @@ export async function runPlan(options) {
       } else if (missing.length) {
         ({ reviews, verdict } = failedCheck('Files',
           [
+            lostPaths.length ? `Parent acceptance failed. Previously accepted paths are missing or have the wrong type: ${lostPaths.join(', ')}. Preserve existing work. Restore missing deliverables before repeating the check. Report any path conflict instead of overwriting it.` : '',
             missingFiles.length ? `These files were not saved: ${missingFiles.join(', ')}. Describing code in a reply does not save it. Call write_file for each file with its full content.` : '',
             missingDirectories.length ? `These directories do not exist: ${missingDirectories.join(', ')}. Create them in the working folder, for example with run_command: node -e "for (const p of process.argv.slice(1)) require('node:fs').mkdirSync(p, { recursive: true })" ${missingDirectories.join(' ')}` : '',
-            blockedDirectories.length ? `A regular file occupies each of these directory paths: ${blockedDirectories.join(', ')}. Do not write a file with a folder's name; remove the file before creating the folder.` : '',
+            blockedDirectories.length ? `A regular file occupies each of these directory paths: ${blockedDirectories.join(', ')}. Do not write a file with a folder's name; preserve it and report the conflict.` : '',
           ].filter(Boolean).join(' ')));
       } else if (step.verify && (!requiredRun || commandFailed(requiredRun) || emptyTestRun)) {
         const note = emptyTestRun ? 'No passing tests were recorded. ' : '';
@@ -1171,7 +1245,7 @@ export async function runPlan(options) {
           tickets.set(ticket.id, updated);
         }
         ({ reviews, verdict } = await reviewStep({
-          run, goal, file, step, text, output, workDir, files: [...saved], checkedDirectories,
+          run, goal, file, step, text, output, workDir, files: [...saved], prior,
           requireTests: (executor === 'developer' && step.type !== 'decision') || step.type === 'feature', executorCommands: reply.commands, tickets: activeTickets,
           coordinators, guidance: reply.guidance ?? '',
           followups: clip(plan.steps.slice(index + 1).filter(({ step: next }) => next && next.status !== 'done')
@@ -1197,7 +1271,7 @@ export async function runPlan(options) {
         trace('review-recovery', { step: step.number, outcome: history.outcome, error: incomplete.error });
         const nextAction = history.reviewRecoveries >= MAX_REVIEW_PASSES || activeBudget.elapsedMs >= stepTimeoutMs
           ? "Resolve the review issue before explicitly renewing this step's budget."
-          : 'Resolve the missing prerequisite or evidence, then resume review of the saved work.';
+          : 'Resolve the missing prerequisite or evidence, then retry review of the saved work with "proceed".';
         return `Step ${step.number} review paused (${history.outcome}): ${incomplete.text}\nWork is saved and unaccepted. ${nextAction}`;
       }
       delete history.reviewPending;
@@ -1273,7 +1347,7 @@ export async function runPlan(options) {
       Object.assign(history, { files, fingerprint, feedback });
       await persistState();
       if (verdict !== 'NEEDS WORK') break;
-      if (step.type === 'verification' && requiredRun && (commandFailed(requiredRun) || emptyTestRun)) {
+      if (step.type === 'verification' && (lostPaths.length || (requiredRun && (commandFailed(requiredRun) || emptyTestRun)))) {
         feedback = `Verification failed. Resolve the failing check before running this read-only step again.\n${feedback}`;
         break;
       }

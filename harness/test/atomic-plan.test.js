@@ -626,6 +626,11 @@ test('an invalid scaffold split falls back to bounded scaffold tickets and retai
   assert.deepEqual(atomic.steps.map(({ step }) => step.files), [['package.json', 'a.js'], ['b.js'], []]);
   assert.deepEqual(atomic.steps.map(({ step }) => step.type), ['scaffold', 'scaffold', 'verification']);
   assert.equal(atomic.steps[2].step.verify, original.verify);
+  for (const { step } of atomic.steps.slice(0, 2)) {
+    assert.doesNotMatch(step.context, /Verify the original acceptance|Original ticket acceptance/);
+    assert.ok(!step.doneWhen.includes(original.doneWhen));
+  }
+  assert.match(atomic.steps[2].step.context, /Verify the original acceptance/);
 });
 
 test('verification inputs are not removed when an earlier ticket did not create them', async (t) => {
@@ -1152,4 +1157,151 @@ test('a recovery split preserves parent grouping and later steps complete indepe
   ], result);
   assert.match(await fs.readFile(path.join(dir, '02-app.md'), 'utf8'), /Status: done/);
   assert.match(await runAtomicPlan({ dir, workDir: root, executors: EXECUTORS, writers: new Set(['developer']), saveFile: save, coordinators: true, run }), /already done/);
+});
+
+test('folder evidence recovers a stalled review, preserves a follow-up and reaches combined acceptance', async (t) => {
+  const { root, dir, save } = await setup(t);
+  await save('01-setup.md', `# Step 1: Setup
+Agent: developer
+Type: scaffold
+Review: qa
+Files: src/, public/, index.html
+Status: pending
+Done when: The page and both directories are present.
+## Context
+Create the project layout.
+`);
+  const proposal = { tasks: [
+    { title: 'Create directories', files: ['src/', 'public/'], doneWhen: 'Both folders exist.', context: 'Create src/ and public/.' },
+    { title: 'Create entry page', files: ['index.html'], doneWhen: 'Page has a main element.', context: 'Write index.html.' },
+  ].map((task) => ({ ...task, agent: 'developer', review: 'qa' })) };
+  const options = { dir, executors: EXECUTORS, writers: new Set(['developer']), coordinators: true, saveFile: save };
+  await createAtomicPlan({ ...options, save, run: async () => ({ text: JSON.stringify(proposal) }) });
+  const prompts = [];
+  let executions = 0;
+  const run = async (agent, prompt) => {
+    if (agent === 'developer') {
+      if (++executions === 1) {
+        await fs.mkdir(path.join(root, 'src'));
+        await fs.mkdir(path.join(root, 'public'));
+        return { text: 'Created folders.', files: ['src/', 'public/'] };
+      }
+      await fs.writeFile(path.join(root, 'index.html'), '<main></main>');
+      return { text: 'Created page.', files: ['index.html'] };
+    }
+    if (agent === 'qa-reviewer') {
+      prompts.push(prompt);
+      if (prompts.length === 1) return { text: 'BLOCKED\nReview incomplete: Step 1 is marked as in progress, but there is no evidence provided to confirm that the folders src/ and public/ were actually created.' };
+      if (prompts.length === 2) return { text: 'GOOD\nTests: not applicable; both folders confirmed.\nFollow-up: [low] Document the public folder in README.' };
+      return { text: 'GOOD\nTests: not applicable; layout checked.' };
+    }
+    if (agent === 'planner') return { text: 'RESULT:\nLayout saved.\nCONTEXT:\nNONE' };
+    throw new Error(agent);
+  };
+  const result = await runAtomicPlan({ ...options, run });
+  assert.match(result, /All 2 remaining steps/);
+  assert.equal(executions, 2);
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[0], /Type: scaffold/);
+  assert.doesNotMatch(prompts[0], /Status: in progress|The page and both directories are present/);
+  assert.match(prompts[1], /Recheck the saved work once[\s\S]*confirmed these paths are directories: src\/, public\//);
+  assert.match(prompts[2], /TASK-1: Both folders exist.*src\/ \(present\), public\/ \(present\)/);
+  assert.match(prompts[2], /The page and both directories are present/);
+  const read = (file) => fs.readFile(path.join(dir, file), 'utf8');
+  assert.match(await read('atomic/01-task.md'), /Status: done[\s\S]*confirmed these paths are directories: src\/, public\//);
+  assert.match(await read('atomic/tickets/BUG-1.md'), /Priority: low\nStatus: open[\s\S]*Document the public folder/);
+  assert.match(await read('atomic/02-task.md'), /BUG-1 \(low\)/);
+  assert.match(await read('01-setup.md'), /Status: done/);
+  assert.match(await runAtomicPlan({ ...options, run }), /already done/);
+  assert.equal(executions, 2);
+});
+
+test('combined review catches a lost parent deliverable and repairs it without replaying accepted tickets', async (t) => {
+  const { root, dir, save } = await setup(t);
+  const proposal = { tasks: [
+    tasks.tasks[0],
+    { title: 'Save settings', agent: 'developer', review: 'qa', files: ['settings.json'],
+      doneWhen: 'Settings are saved.', context: 'Save settings and retain configuration.' },
+  ] };
+  const options = { dir, workDir: root, executors: EXECUTORS, writers: new Set(['developer']), coordinators: true, saveFile: save };
+  await createAtomicPlan({ ...options, save, run: async () => ({ text: JSON.stringify(proposal) }) });
+  const calls = [];
+  const config = path.join(root, 'package.json');
+  const run = async (agent, prompt) => {
+    if (agent === 'developer') {
+      calls.push(prompt);
+      if (calls.length === 2) {
+        await fs.unlink(config);
+        await fs.writeFile(path.join(root, 'settings.json'), '{}');
+        return { text: 'Saved settings.', files: ['settings.json'] };
+      }
+      await fs.writeFile(config, '{}');
+      return { text: 'Saved config.', files: ['package.json'] };
+    }
+    if (agent === 'qa-reviewer') return { text: 'GOOD\nTests: not applicable; checked JSON.' };
+    if (agent === 'planner') return { text: 'RESULT:\nSaved.\nCONTEXT:\nNONE' };
+    throw new Error(agent);
+  };
+  const result = await runAtomicPlan({ ...options, run });
+  assert.match(result, /All 2 remaining steps/);
+  assert.equal(calls.length, 3);
+  assert.match(calls[2], /CURRENT TASK: Step 2:[\s\S]*Parent acceptance failed.*package.json/);
+  assert.equal(await fs.readFile(config, 'utf8'), '{}');
+});
+
+test('a real failing feature test returns only the feature to development and QA closes the fix', async (t) => {
+  const { root, dir, save } = await setup(t);
+  await save('01-setup.md', `# Step 1: Addition
+Agent: developer
+Type: feature
+Review: qa
+Files: index.html, add.mjs
+Status: pending
+Done when: A page with a result element exists and add(2, 3) returns 5.
+## Context
+Create a page and a separate addition module.
+`);
+  const proposal = { tasks: [
+    { title: 'Page', type: 'scaffold', files: ['index.html'], doneWhen: 'Page has a result element.', context: 'Add the output element.' },
+    { title: 'Addition', type: 'feature', files: ['add.mjs'], doneWhen: 'add(2, 3) returns 5.', context: 'Implement add.' },
+  ].map((task) => ({ ...task, agent: 'developer', review: 'qa' })) };
+  const options = { dir, workDir: root, executors: EXECUTORS, writers: new Set(['developer']), coordinators: true, saveFile: save };
+  await createAtomicPlan({ ...options, save, run: async () => ({ text: JSON.stringify(proposal) }) });
+  const prompts = [];
+  const exits = [];
+  const run = async (agent, prompt) => {
+    if (agent === 'developer') {
+      prompts.push(prompt);
+      if (prompts.length === 1) {
+        await fs.writeFile(path.join(root, 'index.html'), '<output id="result"></output>');
+        return { text: 'Page saved.', files: ['index.html'] };
+      }
+      const op = prompts.length === 2 ? '-' : '+';
+      await fs.writeFile(path.join(root, 'add.mjs'), `export const add = (a,b) => a ${op} b;`);
+      return { text: 'Module saved.', files: ['add.mjs'] };
+    }
+    if (agent === 'planner') return { text: 'RESULT:\nVerified.\nCONTEXT:\nNONE' };
+    if (agent !== 'qa-reviewer') throw new Error(agent);
+    if (prompts.length === 1) return { text: 'GOOD\nTests: not applicable; inspected output.' };
+    if (!exits.length) await fs.writeFile(path.join(root, 'add.test.mjs'), `
+      import test from 'node:test';
+      import assert from 'node:assert/strict';
+      import { add } from './add.mjs';
+      test('add', () => assert.equal(add(2, 3), 5));
+    `);
+    const result = await runCommand({ argv: [process.execPath, '--test', 'add.test.mjs'], cwd: root });
+    exits.push(result.exitCode);
+    return {
+      text: result.exitCode ? 'NEEDS WORK\nBug: [blocking] add.mjs, add(2,3) returned -1 instead of 5, use addition and rerun add.test.mjs.'
+        : 'GOOD\nTests: 1 passed, 0 failed\nTicket: BUG-1 FIXED',
+      commands: [{ command: 'node --test add.test.mjs', folder: '.', ...result }],
+      inspections: [{ tool: 'read_file', path: 'add.mjs' }],
+    };
+  };
+  const result = await runAtomicPlan({ ...options, run });
+  assert.match(result, /All 2 remaining steps/);
+  assert.deepEqual(exits, [1, 0]);
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[2], /CURRENT TASK: Step 2:[\s\S]*BUG-1[\s\S]*returned -1/);
+  assert.match(await fs.readFile(path.join(dir, 'atomic/tickets/BUG-1.md'), 'utf8'), /Status: fixed/);
 });

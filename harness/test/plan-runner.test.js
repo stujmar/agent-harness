@@ -2293,3 +2293,47 @@ test('escalation evidence accepts listing a project folder but not the root or p
     assert.equal(missingEvidence({ inspections: [{ tool: 'list_files', path }] }, issue).length, 1, String(path));
   }
 });
+
+test('Python scaffold syntax failures are repaired before QA without executing the entry point', async () => {
+  const task = withFiles(step(1, 'Python entry', 'developer', 'qa'), 'main.py')
+    .replace('Status: pending', 'Type: scaffold\nStatus: pending')
+    .replace('it is done.', 'main.py defines main and has valid syntax.');
+  await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+  const agents = fakeAgents({
+    developer: (_, n) => {
+      fsSync.writeFileSync(path.join(work, 'main.py'), n === 1 ? 'def main(:' :
+        'def main(): pass\nif __name__ == "__main__": open("ran", "w").close()\n');
+      return { text: 'Saved.', files: ['main.py'] };
+    },
+    'qa-reviewer': { text: 'GOOD\nTests: not applicable; structure only.\nTicket: BUG-1 FIXED',
+      inspections: [{ tool: 'read_file', path: 'main.py' }] },
+    planner: HANDOFF, writer: 'ok',
+  });
+  const result = await runPlan({ dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true });
+  assert.match(result, /All 2 remaining steps/);
+  const dev = agents.calls.filter((c) => c.name === 'developer');
+  assert.equal(dev.length, 2);
+  assert.match(dev[1].prompt, /Python syntax check failed/);
+  assert.equal(agents.calls.filter((c) => c.name === 'qa-reviewer').length, 1);
+  assert.match(await read('01-write-add.md'), /python3 compile\(\) main.py.*exit code 0/);
+  assert.match(await read('tickets/BUG-1.md'), /Status: fixed/);
+  for (const file of ['ran', '__pycache__']) await assert.rejects(fs.stat(path.join(work, file)), { code: 'ENOENT' });
+});
+
+test('unresolved folder review stays with QA after one retry and resumes without rewriting', async () => {
+  const task = withFiles(step(1, 'Make directory', 'developer', 'qa'), 'src/');
+  await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+  await fs.mkdir(path.join(work, 'src'));
+  const agents = fakeAgents({
+    developer: 'Already present.',
+    'qa-reviewer': (_, n) => n <= 2 ? 'BLOCKED\nReview incomplete: Missing evidence of required contents.' : 'GOOD',
+    planner: HANDOFF, writer: 'ok',
+  });
+  const options = { dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true };
+  assert.match(await runPlan(options), /review_incomplete/);
+  assert.match(await read('01-write-add.md'), /Status: in progress[\s\S]*confirmed these paths are directories: src\//);
+  assert.equal(agents.calls.filter((c) => c.name === 'qa-reviewer').length, 2);
+  await assert.rejects(read('bugs.md'), { code: 'ENOENT' });
+  assert.match(await runPlan(options), /All 2 remaining steps/);
+  assert.equal(agents.calls.filter((c) => c.name === 'developer').length, 1);
+});
