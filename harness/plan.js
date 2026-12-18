@@ -166,6 +166,23 @@ function looksLikeFolder(file) {
   return Boolean(name) && !name.includes('.') && !EXTENSIONLESS_FILES.test(name);
 }
 
+// Shared with the runner so existing partitions keep the same scope on resume.
+export function partitionCriterion(files) {
+  return `${files.join(' and ')} ${files.length > 1 ? 'are' : 'is'} created with the structure required for these paths.`;
+}
+
+export function isStructurePartition(step) {
+  if (step.type !== 'implementation' || step.verify || !step.files.length ||
+      !/\b(?:structure|scaffolding|scaffold|boilerplate)\b/i.test(step.title) ||
+      step.doneWhen !== partitionCriterion(step.files) ||
+      !step.context.startsWith(`Create only ${step.files.join(' and ')}.`)) return false;
+
+  // Ignore path names like "bin/run" when looking for runtime requirements.
+  const instructions = step.files.reduce((text, file) => text.replaceAll(file, ''), step.context)
+    .replace(/\binitialize (?:the )?(?:project )?(?:folder|directory|structure)\b/gi, '');
+  return !/\b(?:implement|executes?|runs?|loads?|initializes?|renders?|responds?|tests?|tested)\b/i.test(instructions);
+}
+
 // A step file -> { file, number, title, agent, reviews, unknownReviews, hasReviewLine, files,
 // hasFilesLine, doneWhen, status, context, result }. `number` comes from the file name, so the order never depends on
 // what the model wrote inside the file.
@@ -192,7 +209,10 @@ export function parseStep(markdown, file) {
   reviews.sort((a, b) => REVIEW_KINDS.indexOf(a) - REVIEW_KINDS.indexOf(b));
 
   const filesText = field('Files?');
-  const mentionsFolders = /\b(?:folders?|director(?:y|ies))\b/i.test(markdown);
+  // Explicit slash markers take precedence. A folder mentioned in a review
+  // or handoff must never change an extensionless file into a folder on resume.
+  const mentionsFolders = /\b(?:folders?|director(?:y|ies))\b/i.test(header.join('\n') + '\n' + sectionBody(markdown, 'Context'));
+  const explicitFolders = /[\\/][`'"]*\s*(?:,|$)/.test(filesText ?? '');
   const files = (filesText ?? '')
     .split(',')
     .map((f) => {
@@ -202,7 +222,7 @@ export function parseStep(markdown, file) {
     .filter((f) => f && !/^(none|n\/a)\.?$/i.test(f))
     // Models often list folders without the trailing slash ("src"); treat those as directories
     // so the runner checks for a real folder instead of asking for a file called "src".
-    .map((f) => (mentionsFolders && looksLikeFolder(f) ? `${f}/` : f));
+    .map((f) => (mentionsFolders && !explicitFolders && looksLikeFolder(f) ? `${f}/` : f));
 
   const status = (field('Status') ?? '').toLowerCase();
   return {

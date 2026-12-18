@@ -1993,7 +1993,7 @@ test('a truncated document still requires reviewer inspection', async () => {
   await fs.writeFile(path.join(work, 'guide.md'), 'x'.repeat(4000));
   const { run, calls } = fakeAgents({
     developer: { text: 'Saved.', files: ['guide.md'] },
-    'qa-reviewer': (_, n) => ({ text: 'GOOD\nTests: not applicable', inspections: n === 1 ? [] : [{ tool: 'read_file', path: 'guide.md' }] }),
+    'qa-reviewer': (_, n) => ({ text: 'GOOD\nTests: not applicable', inspections: [{ tool: 'read_file', path: n === 1 ? 'unrelated.md' : 'guide.md' }] }),
     planner: HANDOFF, writer: 'ok',
   });
   await runPlan({ dir, executors: EXECUTORS, run, coordinators: true, skipPreparation: true });
@@ -2376,25 +2376,26 @@ Review only this ticket. The final ticket checks the combined outcome.
   assert.match(await read('tickets/BUG-1.md'), /Status: open[\s\S]*Vega/);
 });
 
-for (const scenario of ['already fixed', 'compatible fix', 'major upgrade', 'security required', 'broken tree']) {
+for (const scenario of ['already fixed', 'stale advice', 'compatible fix', 'major upgrade', 'security required', 'broken tree']) {
   test(`npm installation review recovery: ${scenario}`, async () => {
     const folder = 'frontend';
     const cwd = path.join(work, folder);
     await fs.mkdir(cwd);
     for (const file of ['package.json', 'package-lock.json']) await fs.writeFile(path.join(cwd, file), '{}');
     const task = withFiles(step(1, 'Install frontend dependencies', 'developer', 'qa'), 'none')
-      .replace('Status:', 'Type: verification\nVerify: npm install\nStatus:')
+      .replace('Status:', scenario === 'stale advice' ? 'Type: implementation\nStatus:' : 'Type: verification\nVerify: npm install\nStatus:')
       .replace('it is done.', scenario === 'security required' ? 'No vulnerabilities remain.' : 'Frontend dependencies are installed.');
     await fs.writeFile(path.join(dir, '01-write-add.md'), task);
     const install = { ...RUN, command: 'npm install', folder, output: '4 high severity vulnerabilities' };
     let manuallyFixed = false;
-    const resume = scenario === 'already fixed';
+    const resume = scenario === 'already fixed' || scenario === 'stale advice';
     if (resume) {
       const fingerprint = createHash('sha256').update(stepInstructions(task)).digest('hex');
       await fs.writeFile(path.join(dir, 'run-state.json'), JSON.stringify({
         1: { attempts: 1, files: [], fingerprint, feedback: 'BLOCKED\nReview incomplete: 4 high severity vulnerabilities. Run npm audit fix --force.',
           outcome: 'review_incomplete', reviewRecoveries: 2,
-          reviewPending: { text: 'Installed.', commands: [install], files: [], executor: 'developer', ticketIds: [] } },
+          auditRecovered: scenario === 'stale advice',
+          reviewPending: { text: 'Installed. 4 high severity vulnerabilities, run npm audit fix --force.', commands: [install], files: [], executor: 'developer', ticketIds: [] } },
       }));
     }
     const calls = [];
@@ -2403,7 +2404,7 @@ for (const scenario of ['already fixed', 'compatible fix', 'major upgrade', 'sec
       developer: { text: 'Installed.', commands: [install] },
       'qa-reviewer': (prompt) => {
         review = prompt;
-        return 'GOOD\nTests: not applicable; installation.';
+        return { text: 'GOOD\nTests: not applicable; installation.', inspections: [] };
       },
       planner: HANDOFF, writer: 'ok',
     });
@@ -2437,8 +2438,135 @@ for (const scenario of ['already fixed', 'compatible fix', 'major upgrade', 'sec
       }
     } else {
       assert.match(review, /Latest dependency evidence/);
+      assert.doesNotMatch(review, /4 high severity vulnerabilities|npm audit fix --force/);
       assert.match(result, /All 2 remaining steps/);
       assert.match(await read('01-write-add.md'), /Current audit:/);
     }
   });
 }
+
+for (const resume of [false, true]) test(`QA accepts the split Vue scaffold from disk, resume: ${resume}`, async () => {
+  const folder = 'src/frontend/public/';
+  const file = 'src/frontend/src/App.vue';
+  const source = '<template><main>Preview</main></template>';
+  const task = `# Step 1: Create project directory structure (part 1 of 3)
+Agent: developer
+Type: implementation
+Review: qa
+Files: ${folder}, ${file}
+Status: pending
+Done when: ${folder} and ${file} are created with the structure required for these paths.
+Parent step: 1
+
+## Context
+
+Create only ${folder} and ${file}.
+
+Original ticket context (reference; do only this ticket's portion): Initialize the project folder and create the required subfolders and files as outlined in the plan.
+
+Parent step 1: Set up project structure
+Review only this ticket. The final ticket checks the combined outcome.
+`;
+  await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+  await fs.mkdir(path.join(work, folder), { recursive: true });
+  await fs.mkdir(path.dirname(path.join(work, file)), { recursive: true });
+  await fs.writeFile(path.join(work, file), source);
+  if (resume) {
+    const fingerprint = createHash('sha256').update(stepInstructions(task))
+      .update(folder).update('[directory]').update(file).update(source).digest('hex');
+    await fs.writeFile(path.join(dir, 'run-state.json'), JSON.stringify({
+      1: { attempts: 1, files: [folder, file], fingerprint, outcome: 'review_incomplete', reviewRecoveries: 2,
+        feedback: 'BLOCKED\nReview incomplete: Evidence missing: inspect affected project files with read_file or validate_assets.',
+        reviewPending: { text: 'Created.', commands: [], files: [file], executor: 'developer', ticketIds: [] } },
+    }));
+  }
+  const agents = fakeAgents({
+    developer: 'Already created.',
+    'qa-reviewer': { text: `GOOD\nTests: not applicable\nFollow-up: [low] ${file}, add chart logic and verify with a test.`, inspections: [] },
+    planner: HANDOFF, writer: 'ok',
+  });
+  const result = await runPlan({ dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true });
+  assert.match(result, /All 2 remaining steps/);
+  assert.equal(agents.calls.filter(c => c.name === 'developer').length, resume ? 0 : 1);
+  const reviews = agents.calls.filter(c => c.name === 'qa-reviewer');
+  assert.equal(reviews.length, 1);
+  assert.ok(reviews[0].prompt.includes(source));
+  assert.ok(reviews[0].prompt.includes(folder + ' entries: []'));
+  assert.match(await read('01-write-add.md'), /App.vue \(\d+ bytes, complete text supplied\)/);
+  assert.match(await read('tickets/BUG-1.md'), /Status: open[\s\S]*chart logic/);
+});
+
+test('QA receives complete extensionless and arbitrary text files, including extra writes', async () => {
+  const task = withFiles(step(1, 'Provide boilerplate', 'developer', 'qa'), 'bin/, bin/start')
+    .replace('Status:', 'Type: scaffold\nStatus:');
+  await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+  await fs.mkdir(path.join(work, 'bin'));
+  await fs.writeFile(path.join(work, 'bin/start'), '#!/bin/sh\nexit 0');
+  await fs.writeFile(path.join(work, 'bin/template.unfamiliar'), 'Olá');
+  const agents = fakeAgents({
+    developer: { text: 'Saved.', files: ['bin/template.unfamiliar'] },
+    'qa-reviewer': { text: 'GOOD\nTests: not applicable', inspections: [] },
+    planner: HANDOFF, writer: 'ok',
+  });
+  const result = await runPlan({ dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true });
+  assert.match(result, /All 2 remaining steps/);
+  const { prompt } = agents.calls.find(c => c.name === 'qa-reviewer');
+  assert.match(prompt, /bin\/ entries: \["start","template.unfamiliar"\]/);
+  assert.match(prompt, /--- bin\/start ---\n#!\/bin\/sh/);
+  assert.match(prompt, /--- bin\/template.unfamiliar ---\nOlá/);
+});
+
+for (const content of [false, true]) test(`binary file presence is distinct from content review: ${content}`, async () => {
+  const file = 'state.custom';
+  const task = withFiles(step(1, 'Create state', 'developer', 'qa'), file)
+    .replace('it is done.', content ? 'The binary has a valid header.' : 'state.custom is created.')
+    .replace('Do Create state.', 'Create state.custom.');
+  await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+  await fs.writeFile(path.join(work, file), Buffer.from([0, 255, 1]));
+  const agents = fakeAgents({
+    developer: { text: 'Saved.', files: [file] },
+    'qa-reviewer': { text: 'GOOD\nTests: not applicable', inspections: [] },
+    planner: HANDOFF, writer: 'ok',
+  });
+  const result = await runPlan({ dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true });
+  assert.match(result, content ? /review_incomplete.*state.custom/s : /All 2 remaining steps/);
+  const { prompt } = agents.calls.find(c => c.name === 'qa-reviewer');
+  assert.match(prompt, /state.custom \(3 bytes, binary or non-UTF-8/);
+  assert.doesNotMatch(prompt, /--- state.custom ---|\0|�/);
+});
+
+test('a large binary deliverable can be reviewed using the recorded validation result', async () => {
+  const task = withFiles(step(1, 'Validate data', 'developer', 'qa'), 'data.blob')
+    .replace('Status:', 'Type: verification\nVerify: node --test\nStatus:')
+    .replace('it is done.', 'The binary header passes validation.');
+  await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+  await fs.writeFile(path.join(work, 'data.blob'), Buffer.alloc(25000));
+  const agents = fakeAgents({
+    developer: { text: 'Validated.', commands: [RUN] },
+    'qa-reviewer': { text: 'GOOD\nTests: 3 passed, 0 failed', inspections: [] },
+    planner: HANDOFF, writer: 'ok',
+  });
+  const result = await runPlan({ dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true });
+  assert.match(result, /All 2 remaining steps/);
+  const { prompt } = agents.calls.find(c => c.name === 'qa-reviewer');
+  assert.match(prompt, /25000 bytes, binary or non-UTF-8/);
+  assert.match(prompt, /Required Verify result:[\s\S]*# pass 3/);
+});
+
+test('a generated structure partition checks JS syntax without requiring future feature tests', async () => {
+  const task = withFiles(step(1, 'Create project directory structure (part 2 of 3)', 'developer', 'qa'), 'main.js, server.js')
+    .replace('it is done.', 'main.js and server.js are created with the structure required for these paths.')
+    .replace(/Do Create project.*/, 'Create only main.js and server.js.\n\nOriginal ticket context (reference; do only this ticket\'s portion): Initialize the project folder.');
+  await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+  for (const name of ['main.js', 'server.js']) await fs.writeFile(path.join(work, name), '// Placeholder');
+  const agents = fakeAgents({
+    developer: { text: 'Created.', files: ['main.js', 'server.js'] },
+    'qa-reviewer': { text: 'GOOD\nTests: not applicable', inspections: [] },
+    planner: HANDOFF, writer: 'ok',
+  });
+  const result = await runPlan({ dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true });
+  assert.match(result, /All 2 remaining steps/);
+  const { prompt } = agents.calls.find(c => c.name === 'qa-reviewer');
+  assert.match(prompt, /node --check main.js[\s\S]*node --check server.js/);
+  assert.doesNotMatch(prompt, /QA must run focused behavioral tests/);
+});

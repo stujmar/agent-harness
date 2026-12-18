@@ -598,7 +598,10 @@ const TOOL_FACTORIES = {
       'passes what the next step needs on. Steps already done are skipped.',
     inputSchema: z.object({}),
     callback: async () => {
-      if (planRunning) return 'Could not run the plan: another plan run is active. Wait for it to finish before retrying.';
+      if (planRunning) {
+        events.terminalReply = 'Could not run the plan: another plan run is active. Wait for it to finish before retrying.';
+        return events.terminalReply;
+      }
       planRunning = true;
       try {
         const dir = await resolveInWorkDir(PLAN_DIR);
@@ -628,10 +631,15 @@ const TOOL_FACTORIES = {
           saveFile,
           trace: (phase, details) => log('plan', phase, details, phase === 'stopped' ? 'error' : 'debug'),
         };
-        return await (await hasAtomicPlan(dir) ? runAtomicPlan(options) : runPlan(options));
+        const result = await (await hasAtomicPlan(dir) ? runAtomicPlan(options) : runPlan(options));
+        // A router-initiated run ends the turn just like direct plan execution.
+        // Do not dispatch another specialist around a pause or a review limit.
+        events.terminalReply = result;
+        return result;
       } catch (err) {
         log('plan', `Could not run the plan: ${errorMessage(err)}`, { error: err }, 'error');
-        return `Could not run the plan: ${errorMessage(err)}`;
+        events.terminalReply ??= `Could not run the plan: ${errorMessage(err)}`;
+        return events.terminalReply;
       } finally {
         planRunning = false;
       }
@@ -729,12 +737,12 @@ function makeAgent(name, events, chain = [], messages) {
   reportModelProgress(agent, events, name);
   const guard = createLoopGuard();
   if (name === 'router') agent.addHook(AfterToolCallEvent, (event) => {
-    if (events?.terminalReply) event.agent.cancel({ message: 'Planning stopped; report the recorded failure.' });
+    if (events?.terminalReply) event.agent.cancel({ message: 'Plan processing finished; return the recorded result.' });
   });
   agent.addHook(BeforeToolCallEvent, async (event) => {
     const { name: toolName, input } = event.toolUse;
     if (name === 'router' && events?.terminalReply) {
-      event.cancel = 'Planning stopped; use the recorded failure.';
+      event.cancel = 'Plan processing finished; use the recorded result.';
       return;
     }
     const activity = activityLog.getStore();

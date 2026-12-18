@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { OVERVIEW_FILE, parseStep, setField, setSection, stepInstructions, validatePlan, markIndexDone } from './plan.js';
+import { OVERVIEW_FILE, partitionCriterion, parseStep, setField, setSection, stepInstructions, validatePlan, markIndexDone } from './plan.js';
 import { readPlan, renderStepFile, runPlan } from './plan-runner.js';
 import { createTaskTickets } from './task-tickets.js';
 import { COMMAND_HELP, normalizeTicketVerify, parseCommand, sameCommand } from './terminal.js';
@@ -512,7 +512,7 @@ export async function createAtomicPlan({ dir, executors, writers, run, save, pro
             review: item.step.reviews.join(', ') || 'none',
             files: chunk,
             verify: '',
-            doneWhen: `${chunk.join(' and ')} ${chunk.length > 1 ? 'are' : 'is'} created with the structure required for these paths.`,
+            doneWhen: partitionCriterion(chunk),
             context: `Create only ${chunk.join(' and ')}.`,
           })));
           if (!fallback.problems.length) {

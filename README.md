@@ -361,10 +361,16 @@ or a Done when condition requiring tests,
 requires actual QA test runs; saying
 `Tests: not applicable` is not enough, and zero discovered tests do not count as verification.
 QA gets one verification retry, retaining inspection/search evidence from its first invocation.
-QA can use the runner's disk inspection when every deliverable is a checked directory or a complete
-Markdown, plain-text, HTML, CSS, common text data formats, JavaScript, TypeScript, Python or Go file included in the prompt.
-This includes verification of existing documents. Truncated previews, assets and bug fixes still
-require reviewer inspection. QA findings and explicit test requirements follow the same rules either way.
+The runner builds an inventory from the ticket's `Files` and recorded writes. It checks path types
+on disk, lists up to 25 entries per requested directory and records file sizes in the review.
+QA can inspect complete UTF-8 text directly in the prompt regardless of extension, including files
+like `App.vue`, `.editorconfig` and `bin/start`. The preview budget is 3,000 characters per file
+and 9,000 total. For content requirements, inspect each omitted or truncated file separately.
+Use a relevant `Verify` command for binary contents. PNG and SVG assets still require validation.
+An inventory proves presence and type. QA still checks behavior, test results and bug fixes.
+If an earlier version exhausted review attempts over missing inspection evidence, `proceed` can
+review the unchanged checkpoint once with the new inventory within the existing time budget.
+
 `Type: scaffold` creates initial files or folders for later work. The runner records `node --check`
 for each listed JavaScript file and uses Python 3 to compile listed Python files without executing them or writing bytecode. QA checks this task's acceptance criteria without demanding features
 assigned to later tickets. Syntax and file existence do not prove browser loading or initialization.
@@ -392,8 +398,9 @@ Executor and reviewer prompts exclude historical Result, Reviews and Bugs sectio
 incoming handoffs. The current Context and Done when override handoff suggestions; the planner must
 hand on verified information without replacing the next step's task.
 `Files` may also list required directories with a trailing slash (for example `src/`); `.` and `./`
-refer to the selected working directory. The runner checks those directories exist, while listed files
-must be saved by the executor. An unchanged checkpoint stopped by the old root-directory file check
+refer to the selected working directory. Mark each directory with a slash, especially when listing
+extensionless files alongside folders. QA-reviewed scaffolds and path creation tasks can reuse files
+already present on disk. Ordinary implementation tasks still require recorded writes. An unchanged checkpoint stopped by the old root-directory file check
 resumes at QA without repeating the executor or resetting its budget. `write_file` with a
 trailing-slash path and empty content creates that folder (it refuses if a file already occupies the path).
 Folder writes count toward the write budget and are recorded with their trailing slash. For directory-only

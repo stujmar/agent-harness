@@ -194,3 +194,10 @@ test('a code fence that is never closed, or has a ```js line inside, does not hi
   assert.equal(sectionBody(done, 'Result'), 'ok');
   assert.match(sectionBody(done, 'Context'), /never closed/);
 });
+
+test('explicit folders and later reviews preserve extensionless file paths', () => {
+  const task = '# Step 1: Create folders\nAgent: developer\nFiles: bin/, bin/run, .env.example\n## Context\nCreate the folder and files.';
+  assert.deepEqual(parseStep(task, '01-x.md').files, ['bin/', 'bin/run', '.env.example']);
+  const reviewed = '# Step 1: Create launcher\nFiles: run\n## Context\nCreate run.\n## Reviews\nThe folder contains run.';
+  assert.deepEqual(parseStep(reviewed, '01-x.md').files, ['run']);
+});

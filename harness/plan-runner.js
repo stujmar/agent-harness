@@ -5,11 +5,12 @@
 // All runs persist the budget, including across atomic-plan resumes.
 
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
   OVERVIEW_FILE, PLAN_DIR,
-  canSaveFiles, markIndexDone, parseHandoff, parseOverview, parseStep, setField, setSection, validatePlan,
+  canSaveFiles, isStructurePartition, markIndexDone, parseHandoff, parseOverview, parseStep, setField, setSection, validatePlan,
   sectionBody, stepInstructions,
 } from './plan.js';
 import { BUG_LOG_FILE, isUrgent, parseBugLog, qaFindings, renderBugLog } from './qa-findings.js';
@@ -19,7 +20,7 @@ import {
 } from './tickets.js';
 import { isVisualAsset, referencedAssets, validateAsset } from './assets.js';
 import { auditInstall, recoverInstall } from './npm-recovery.js';
-import { resolveWorkspacePath } from './workspace-tools.js';
+import { isDirectoryDeliverable, reviewFiles, workspaceEntry } from './review-files.js';
 import { normalizeCommand, sameCommand, runCommand } from './terminal.js';
 
 export const MAX_STEP_ATTEMPTS = 2; // initial execution and one direct correction
@@ -34,8 +35,6 @@ const MAX_REVIEW_CHARS = 2500;
 const MAX_FEEDBACK_CHARS = 1500;
 const MAX_RUN_OUTPUT_CHARS = 1500;
 const MAX_LISTED_RUNS = 5;
-const MAX_FILE_CHARS = 3000; // of one file shown to a reviewer
-const MAX_FILES_CHARS = 9000; // of all the files shown to a reviewer
 const CODE_PATH = /\.(?:[cm]?[jt]sx?|py|go)(?=[\s,.:;)\]`]|$)/i;
 const RECOVERY_SCOPE =
   'The original Context, Done when and required files are authoritative. Recovery guidance is advisory, not new acceptance criteria. ' +
@@ -206,46 +205,13 @@ function isTextOnlyStep(step, tickets = []) {
     ['writer', 'researcher', 'designer', 'web_search_agent'].includes(step.agent));
 }
 
-// Only complete documents supplied from disk can stand in for a separate QA read.
-async function filesSection(workDir, files) {
-  const parts = [];
-  const documents = new Set();
-  let used = 0;
-  for (const [i, rel] of files.entries()) {
-    if (used >= MAX_FILES_CHARS) {
-      parts.push(`[${files.length - i} more files not shown: read them with read_file]`);
-      break;
-    }
-    if (isVisualAsset(rel)) {
-      parts.push(`--- ${rel} ---\n${JSON.stringify(await validateAsset(workDir, rel))}`);
-      continue;
-    }
-    const entry = await workspaceEntry(workDir, rel);
-    if (!entry?.stat.isFile()) continue;
-    let text;
-    try {
-      text = await fs.readFile(entry.abs, 'utf8');
-    } catch (error) {
-      if (error.code === 'ENOENT') continue;
-      throw error;
-    }
-    const shown = text.slice(0, Math.min(MAX_FILE_CHARS, MAX_FILES_CHARS - used));
-    used += shown.length;
-    if (shown.length === text.length && /\.(?:md|markdown|txt|html?|css|json|jsonl|csv|tsv|ya?ml|toml|xml|ini|[cm]?[jt]sx?|py|go)$/i.test(rel)) documents.add(rel);
-    const note = shown.length < text.length ? ` (first ${shown.length} of ${text.length} characters; read the rest with read_file)` : '';
-    parts.push(`--- ${rel}${note} ---\n${shown}`);
-  }
-  return { documents, filesText: parts.length ? `Project files as they are on disk now:\n\n${parts.join('\n\n')}` : '' };
-}
-
 // A step stays in progress until all reviewers sign off. Its bookkeeping and
 // previous verdicts are not inputs to a fresh acceptance decision.
 function reviewInstructions(text) {
   return stepInstructions(text).replace(/^Status:[^\n]*\n/im, '');
 }
 
-function reviewPrompt({ evidence, kind, goal, file, step, text, output, filesText, executorCommands, tickets = [], guidance = '', followups = '' }) {
-  const scaffold = step.type === 'scaffold';
+function reviewPrompt({ evidence, scaffold, kind, goal, file, step, text, output, filesText, executorCommands, tickets = [], guidance = '', followups = '' }) {
   const ask = [
     'Check only the current Done when and Context. Check parent acceptance across all work only on the final ticket when instructed.',
     'First line exactly GOOD, NEEDS WORK or BLOCKED. GOOD means all required checks passed. Optional suggestions never block.',
@@ -256,7 +222,7 @@ function reviewPrompt({ evidence, kind, goal, file, step, text, output, filesTex
   ].join(' ');
   const look = step.files.length && step.files.every(isDirectoryDeliverable) && !filesText
     ? 'Use the runner directory checks for existence. Use list_files only if contents are required.'
-    : filesText ? 'The files are below; read any other file you need with read_file.' : 'Read any file it names with read_file.';
+    : filesText ? 'The files are below; read any other file you need with read_file.' : 'Use the recorded checks and inspect any missing evidence.';
   const todo = kind === 'qa'
     ? scaffold
       ? `${look} Review only this scaffold against its acceptance criteria. Syntax checks do not prove browser loading or initialization. Require recorded runtime checks for any behavior promised by this task; do not require features assigned to later tickets.`
@@ -326,7 +292,7 @@ async function inspectParent(workDir, parent) {
 // both the criterion and the local instructions to describe the listed paths
 // exclusively. A parent acceptance check or any extra instruction opts out.
 function creationOnly(step) {
-  if (step.type !== 'implementation' || step.verify || !step.files.length) return false;
+  if (!['implementation', 'scaffold'].includes(step.type) || step.verify || !step.files.length) return false;
   const context = step.context.replace(/\n+Parent step \d+: [^\n]+\nReview only this ticket\. The final ticket checks the combined outcome\.$/, '');
   const criterion = step.doneWhen.match(/^(.+?) (?:is created|are created|exists?|is present|are present)\.?$/i);
   const request = context.match(/^Create (.+?)(?: (?:which (?:will serve|serves) )?as (?:the |an )?entry point(?: for the (?:application|app|project))?)?\.?$/i);
@@ -350,7 +316,7 @@ async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText
   const deliverables = [...new Set([...files, ...step.files])];
   const structureOnly = !tickets.length && !prior.length && creationOnly(step) &&
     deliverables.every((name) => step.files.includes(name));
-  const scaffold = step.type === 'scaffold' || structureOnly;
+  const scaffold = step.type === 'scaffold' || structureOnly || (!tickets.length && isStructurePartition(step));
   const scaffoldChecks = [];
   if (scaffold) {
     for (const name of step.files.filter((file) => /\.(?:cjs|mjs|js|py)$/i.test(file))) {
@@ -383,23 +349,18 @@ async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText
       }
     }
   }
-  const checkedDirectories = [];
-  for (const name of deliverables.filter(isDirectoryDeliverable)) {
-    if ((await workspaceEntry(workDir, name))?.stat.isDirectory()) checkedDirectories.push(name);
-  }
-  const { filesText, documents } = await filesSection(workDir, deliverables.filter((name) => !isDirectoryDeliverable(name)));
+  const { files: checkedFiles, directories: checkedDirectories, documents, binary, inventory, filesText } =
+    await reviewFiles(workDir, deliverables);
   // The execution gate checks the exact Verify command and its result before review.
   const verifiedCommand = step.verify && executorCommands.findLast((command) => sameCommand(command.command, step.verify));
-  const runnerInspected = (deliverables.length
-    ? deliverables.every((name) => checkedDirectories.includes(name) || documents.has(name))
-    : !tickets.length && verifiedCommand && !commandFailed(verifiedCommand) &&
-      (!isTestCommand(verifiedCommand) || ranTests(verifiedCommand)));
-  const checkedFiles = [];
-  for (const name of deliverables.filter((name) => !isDirectoryDeliverable(name))) {
-    if ((await workspaceEntry(workDir, name))?.stat.isFile()) checkedFiles.push(name);
-  }
+  const verified = verifiedCommand && !commandFailed(verifiedCommand) && (!isTestCommand(verifiedCommand) || ranTests(verifiedCommand));
+  const pendingInspection = deliverables.filter(name =>
+    !checkedDirectories.includes(name) && !documents.has(name) && !(binary.has(name) && verified));
   const existenceEvidence = deliverables.length && !tickets.length &&
     deliverables.every((name) => checkedDirectories.includes(name) || checkedFiles.includes(name));
+  const pathsSufficient = structureOnly && existenceEvidence && !deliverables.some(isVisualAsset);
+  const runnerInspected = deliverables.length ? pathsSufficient || !pendingInspection.length : !tickets.length &&
+    Boolean(verified || auditEvidence);
   const existenceCriterion = /^(?:the |a |an )?(?:new |empty )?(?:[a-z0-9_./-]+(?:\s+files?)?|files?(?:\s+[a-z0-9_./-]+)?)\s+(?:exists?(?:\s+in\s+the\s+project\s+directory)?|(?:is|are)\s+(?:created|present|in place))(?:\s+and\s+(?:exists?(?:\s+in\s+the\s+project\s+directory)?|(?:is\s+)?placed\s+in\s+the\s+project\s+structure))?\.?$/i.test(step.doneWhen.trim());
   const fileEvidence = checkedFiles.length
     ? `Runner filesystem inspection: confirmed these paths are regular files: ${checkedFiles.join(', ')}. ` +
@@ -413,7 +374,7 @@ async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText
     'Runner evidence for this review. The runner updates status after acceptance.',
     auditEvidence ? `Latest dependency evidence (supersedes install-time audit warnings): ${auditEvidence}
 Check the actual acceptance criteria. For installation alone, a successful install and passing dependency tree check are sufficient. Audit findings already have a separate ticket. Do not duplicate it or require a forced upgrade. Enforce explicit security requirements.` : '',
-    directoryEvidence, fileEvidence,
+    directoryEvidence, fileEvidence, inventory,
     verifiedCommand ? `Required Verify result:\n${renderRuns([verifiedCommand])}` : '',
     scaffoldChecks.length ? `Structure checks only:\n${renderRuns(scaffoldChecks)}` : '',
     prior.length ? `Previously accepted tickets for this parent. Paths were rechecked now. Inspect contents or rerun checks as needed for combined acceptance:\n${prior.join('\n')}` : '',
@@ -428,29 +389,35 @@ Check the actual acceptance criteria. For installation alone, a successful insta
       ? `\nDecode these actual assets with validate_assets and check them against the design: ${assets.join(', ')}.`
       : '';
     let inspection = '';
-    if (kind === 'qa' && runnerInspected && documents.size) {
+    if (!pendingInspection.length && documents.size) {
       inspection = '\nReview the complete files supplied directly. No duplicate read_file call is required. For static markup or styling alone, Tests: not applicable is appropriate unless the task requires tests.';
+    } else if (kind === 'qa' && auditEvidence && runnerInspected && !deliverables.length) {
+      inspection = '\nUse the refreshed dependency checks as inspection evidence. Do not rely on superseded installation warnings.';
     } else if (kind === 'qa' && runnerInspected && !deliverables.length) {
       inspection = '\nThe recorded successful Verify command is inspection evidence; no duplicate step-file read is required. Check whether its output proves every current requirement.';
     } else if (coordinators && !runnerInspected && deliverables.length) {
-      inspection = '\nBefore your verdict, inspect the affected project files with read_file, search_files or validate_assets. The preview alone is not sufficient.';
+      inspection = `\nInspect the remaining paths before your verdict: ${pendingInspection.join(', ')}. Use read_file for omitted text, validate_assets for images or an appropriate check for binary contents.`;
     }
     const allowExistenceOnly = kind === 'qa' && existenceEvidence && existenceCriterion && step.type !== 'feature' && !assets.length;
     if (allowExistenceOnly) {
       inspection += '\nIf the only current requirement is that the listed paths exist, the runner filesystem inspection is sufficient; include exactly "Evidence: existence only" on its own line. Never use this for content, behavior, or other requirements.';
     }
+    if (binary.size && !pathsSufficient) {
+      inspection += '\nFor binary contents, require a relevant recorded check. A text read cannot validate binary data.';
+    }
     if (structureOnly) inspection += '\nThis ticket only creates the listed paths. Check their types and the supplied syntax results. Tests: not applicable is valid for this structure-only work.';
     const codeFiles = deliverables.some((file) => CODE_PATH.test(file));
+    const criterion = structureOnly || isStructurePartition(step) ? '' : step.doneWhen;
     const scaffoldBehavior = scaffold && !step.verify &&
-      /\b(?:loads?|loaded|initiali[sz](?:e[sd]?|ing|ation)|executes?|runs?|renders?|responds?|logs?)\b/i.test(step.doneWhen);
+      /\b(?:loads?|loaded|initiali[sz](?:e[sd]?|ing|ation)|executes?|runs?|renders?|responds?|logs?)\b/i.test(criterion);
     const needsTests = kind === 'qa' && requireTests && !['decision', 'verification'].includes(step.type) &&
       (step.type === 'feature' || (!scaffold && (codeFiles || tickets.some((t) => CODE_PATH.test(t.text)))) ||
-        scaffoldBehavior || /\b(?:tested|tests?)\b/i.test(step.doneWhen));
+        scaffoldBehavior || /\b(?:tested|tests?)\b/i.test(criterion));
     if (needsTests && !allowExistenceOnly) {
       inspection += '\nQA must run focused behavioral tests with run_command and record a nonzero passing result. Report a specific failing cause as a blocking Bug.';
     }
     const prompt = reviewPrompt({
-      evidence, kind, goal, file, step, text: stepText, output, filesText, tickets, guidance, followups,
+      evidence, kind, goal, file, step, text: stepText, output, filesText, tickets, guidance, followups, scaffold,
       executorCommands: executorCommands.filter((c) => c !== verifiedCommand),
     }) + inspection + assetPrompt;
     const inspections = [];
@@ -492,16 +459,20 @@ Check the actual acceptance criteria. For installation alone, a successful insta
       if (/^\s*(?:[-*]\s*)?(?:Bug|Follow[- ]up):\s*\[[^\]]+\]\s*[^,\n]+,\s*<?problem>?,\s*<?suggested fix>?\.?\s*$/im.test(text)) {
         missing.push('replace placeholder Bug findings with observed evidence');
       }
-      const existenceOnly = allowExistenceOnly && !scaffoldBehavior && !/\b(?:tested|tests?)\b/i.test(step.doneWhen) &&
+      const existenceOnly = allowExistenceOnly && !scaffoldBehavior && !/\b(?:tested|tests?)\b/i.test(criterion) &&
         /^\s*Evidence: existence only\s*$/im.test(text);
-      const inspected = (kind === 'qa' && (runnerInspected || existenceOnly)) || inspections.some((entry) =>
-        typeof entry.path === 'string' && (ISSUE_INSPECTION_TOOLS.includes(entry.tool) ||
-          (entry.tool === 'list_files' && checkedDirectories.some((dir) => dir.replace(/\/$/, '') === entry.path))) &&
-        (deliverables.length ? !entry.path.startsWith(`${PLAN_DIR}/`) :
-          entry.path === `${PLAN_DIR}/${file}` || tickets.some((t) => entry.path === `${PLAN_DIR}/${ticketPath(t.id)}`) ||
+      const inspected = deliverables.length
+        ? existenceOnly || runnerInspected || pendingInspection.every(name => binary.has(name)
+          ? commands.some(ranTests)
+          : inspections.some(entry => ISSUE_INSPECTION_TOOLS.includes(entry.tool) && entry.path === name))
+        : (kind === 'qa' && runnerInspected) || inspections.some(entry =>
+          typeof entry.path === 'string' && ISSUE_INSPECTION_TOOLS.includes(entry.tool) &&
+          (entry.path === `${PLAN_DIR}/${file}` || tickets.some(t => entry.path === `${PLAN_DIR}/${ticketPath(t.id)}`) ||
             (step.type === 'verification' && !entry.path.startsWith(`${PLAN_DIR}/`))));
       if (coordinators && ((kind === 'qa' && requireTests) || deliverables.length || tickets.length) && !inspected) {
-        missing.push(deliverables.length ? 'inspect affected project files with read_file or validate_assets'
+        const binaryPaths = pendingInspection.filter(name => binary.has(name));
+        missing.push(binaryPaths.length ? `run a relevant test or provide a Verify command to validate binary contents: ${binaryPaths.join(', ')}`
+          : deliverables.length ? `inspect affected project files with read_file or validate_assets: ${pendingInspection.join(', ')}`
           : `read the step with read_file at ${PLAN_DIR}/${file}`);
       }
       if (coordinators && assets.some((asset) => !inspections.some((e) => e.tool === 'validate_assets' && e.path === asset))) {
@@ -533,7 +504,7 @@ Check the actual acceptance criteria. For installation alone, a successful insta
     const effectiveVerdict = error || external ? 'BLOCKED' : findings.some(isUrgent) ? 'NEEDS WORK' : 'GOOD';
     reviews.push({
       kind, label, text, verdict, effectiveVerdict, commands, findings, error, needsTests,
-      evidence: kind === kinds[0] ? [auditEvidence, directoryEvidence, fileEvidence, ...prior].filter(Boolean).join('\n').trim() : '',
+      evidence: kind === kinds[0] ? [auditEvidence, directoryEvidence, fileEvidence, inventory, ...prior].filter(Boolean).join('\n').trim() : '',
       verification: kind === kinds[0] ? verifiedCommand : null,
       outcome: error ? 'review_incomplete' : external ? 'external_dependency' : findings.some(isUrgent) ? 'product_defect' : 'accepted',
     });
@@ -648,18 +619,6 @@ async function runSafely(run, name, prompt, label, policy = {}) {
 
 const firstLine = (text) => text.split('\n').find((line) => line.trim() && !line.startsWith('('))?.trim() ?? '';
 
-const isDirectoryDeliverable = (file) => /[\\/]$/.test(file);
-
-async function workspaceEntry(workDir, file) {
-  try {
-    const abs = await resolveWorkspacePath(workDir, file.replace(/[\\/]+$/, '') || '.');
-    return { abs, stat: await fs.stat(abs) };
-  } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
-    throw error;
-  }
-}
-
 async function dependencyFingerprint(workDir, folder = '.') {
   return workspaceFingerprint(workDir, '', ['package.json', 'package-lock.json'].map(name => path.join(folder, name)));
 }
@@ -682,7 +641,7 @@ async function workspaceFingerprint(workDir, text, files) {
       continue;
     }
     try {
-      hash.update(await fs.readFile(entry.abs));
+      for await (const chunk of createReadStream(entry.abs)) hash.update(chunk);
     } catch (error) {
       if (error.code === 'ENOENT' || error.code === 'ENOTDIR') hash.update('[missing]');
       else if (error.code === 'EISDIR') hash.update('[directory]');
@@ -1083,7 +1042,15 @@ export async function runPlan(options) {
       const auditResume = coordinators && history.outcome === 'review_incomplete' &&
         !history.auditRecovered && (history.auditBlocked || /vulnerabilit|npm audit/i.test(history.feedback)) &&
         history.reviewPending && auditInstall(history.reviewPending.commands, history.feedback);
-      if (history.reviewPending && history.reviewRecoveries >= MAX_REVIEW_PASSES && !auditResume) {
+      // One review of a pre-inventory checkpoint can use the new evidence.
+      // The original fingerprint and shared time budget must still match.
+      const legacyEvidence = history.reviewPending && !history.reviewPending.inventoryVersion &&
+        history.outcome === 'review_incomplete' && (
+          (step.files.length && /Evidence missing: inspect affected project files/i.test(history.feedback)) ||
+          (isStructurePartition(step) && /behavioral test run/i.test(history.feedback)) ||
+          (history.auditRecovered && !history.auditBlocked && /vulnerabilit|npm audit/i.test(history.feedback))
+        );
+      if (history.reviewPending && history.reviewRecoveries >= MAX_REVIEW_PASSES && !auditResume && !legacyEvidence) {
         return `Step ${step.number} review paused. Review limit reached. Saved work is unaccepted. ` +
           `Resolve the review issue before explicitly renewing this step's budget.\n${clip(history.feedback, MAX_FEEDBACK_CHARS)}`;
       }
@@ -1277,9 +1244,11 @@ export async function runPlan(options) {
           (artifactFiles(reply.files ?? []).length || reply.commands.length)) {
         output = 'The executor returned no final text. Review the recorded files and command results; do not assume the work is complete.';
       }
+      const reuseStructure = step.reviews.includes('qa') && !activeTickets.length &&
+        (step.type === 'scaffold' || creationOnly(step) || isStructurePartition(step));
       const missingFiles = [];
       for (const f of step.files.filter((f) => !isDirectoryDeliverable(f))) {
-        if ((!saved.has(f) && step.type !== 'verification' && !activeTickets.length) ||
+        if ((!saved.has(f) && !reuseStructure && step.type !== 'verification' && !activeTickets.length) ||
             !(await workspaceEntry(workDir, f))?.stat.isFile()) missingFiles.push(f);
       }
       const missingDirectories = [];
@@ -1319,14 +1288,14 @@ export async function runPlan(options) {
         ({ reviews, verdict } = failedCheck('Verification', `${note}Required check: ${step.verify}\n${requiredRun ? renderRuns([requiredRun]) : 'The command was not recorded.'}`));
       } else if (!isTextOnlyStep(step, activeTickets) &&
           writers?.has(executor) && saved.size === 0 && reply.commands.length === 0 &&
-          (!checkedDirectories.length || activeTickets.length)) {
+          (!checkedDirectories.length || activeTickets.length) && !reuseStructure) {
         ({ reviews, verdict } = failedCheck('Activity',
           'No files were saved and no commands were run. Do the work with write_file or verify setup with run_command. ' +
           'For assets, save usable SVG, CSS or JavaScript assets with concrete paths; do not claim they exist without creating them.'));
       } else {
         history.reviewRecoveries = reviewingSaved ? (history.reviewRecoveries ?? 0) + 1 : 1;
         history.reviewPending = {
-          text: output, commands: reply.commands, files: [...saved], executor,
+          inventoryVersion: 1, text: output, commands: reply.commands, files: [...saved], executor,
           ticketIds: activeTickets.map((ticket) => ticket.id),
         };
         history.files = [...new Set([...step.files, ...saved])];
@@ -1339,8 +1308,18 @@ export async function runPlan(options) {
           tickets.set(ticket.id, updated);
         }
         const install = coordinators && auditInstall(reply.commands, reviewingSaved ? history.feedback : '');
-        if (install && (!reviewingSaved || !history.auditRecovered)) {
+        if (install && (!reviewingSaved || !history.auditRecovered || !reply.inventoryVersion)) {
           await checkInstallation(install);
+        }
+        // Keep the original reply and command output in the checkpoint/trace.
+        // Do not feed superseded audit advice back into QA or the planner.
+        let reviewCommands = reply.commands;
+        if (install && history.auditEvidence && !history.auditBlocked) {
+          const current = `Installed with ${install.command} (exit 0). ${history.auditEvidence}`;
+          if (!step.files.length && !activeTickets.length) output = current;
+          reviewCommands = reply.commands.map(command => command === install
+            ? { ...command, output: '[Install-time audit superseded by the dependency check above.]' }
+            : command);
         }
         if (install && history.auditBlocked) {
           verdict = 'BLOCKED';
@@ -1349,7 +1328,7 @@ export async function runPlan(options) {
             text: `BLOCKED\nReview incomplete: ${error}`, outcome: 'review_incomplete' }];
         } else ({ reviews, verdict } = await reviewStep({
           run, auditEvidence: install && history.auditEvidence, goal, file, step, text, output, workDir, files: [...saved], prior,
-          requireTests: (executor === 'developer' && step.type !== 'decision') || step.type === 'feature', executorCommands: reply.commands, tickets: activeTickets,
+          requireTests: (executor === 'developer' && step.type !== 'decision') || step.type === 'feature', executorCommands: reviewCommands, tickets: activeTickets,
           coordinators, guidance: reply.guidance ?? '',
           followups: clip(plan.steps.slice(index + 1).filter(({ step: next }) => next && next.status !== 'done')
             .map(({ step: next }) => `- Step ${next.number}: ${next.title} — ${next.doneWhen}`).join('\n'), MAX_STEP_CHARS / 2),
