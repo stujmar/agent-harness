@@ -2337,3 +2337,41 @@ test('unresolved folder review stays with QA after one retry and resumes without
   assert.match(await runPlan(options), /All 2 remaining steps/);
   assert.equal(agents.calls.filter((c) => c.name === 'developer').length, 1);
 });
+
+for (const behavior of [false, true]) test(`mixed folder and entry file creation with behavior required: ${behavior}`, async () => {
+  const context = 'Create the src folder and the src/index.js file which will serve as the entry point for the application.';
+  await fs.writeFile(path.join(dir, '01-write-add.md'), `# Step 1: Create src folder and index.js
+Agent: developer
+Type: implementation
+Review: qa
+Files: src/, src/index.js
+Status: pending
+Done when: src folder and src/index.js file are created
+Parent step: 1
+
+## Context
+
+${context}${behavior ? ' Implement chart selection.' : ''}
+
+Parent step 1: Set up project structure
+Review only this ticket. The final ticket checks the combined outcome.
+`);
+  const agents = fakeAgents({
+    developer: () => {
+      fsSync.mkdirSync(path.join(work, 'src'));
+      fsSync.writeFileSync(path.join(work, 'src/index.js'), "console.log('Hello, world!');");
+      return { text: 'Created.', files: ['src/', 'src/index.js'] };
+    },
+    'qa-reviewer': { text: 'GOOD\nTests: not applicable\nFollow-up: [low] src/index.js, add initial setup for Vega and Vega-Embed integration, and verify by running a basic visualization test.', inspections: [] },
+    planner: HANDOFF, writer: 'ok',
+  });
+  const result = await runPlan({ dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true });
+  if (behavior) {
+    assert.match(result, /review_incomplete.*behavioral test run/s);
+    return;
+  }
+  assert.match(result, /All 2 remaining steps/);
+  assert.equal(agents.calls.filter(c => c.name === 'qa-reviewer').length, 1);
+  assert.match(await read('01-write-add.md'), /node --check src\/index.js.*exit code 0/);
+  assert.match(await read('tickets/BUG-1.md'), /Status: open[\s\S]*Vega/);
+});

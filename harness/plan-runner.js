@@ -321,12 +321,35 @@ async function inspectParent(workDir, parent) {
   return { prior, missing: [...new Set(missing)] };
 }
 
+// Scrum sometimes labels a structure-only ticket "implementation". Require
+// both the criterion and the local instructions to describe the listed paths
+// exclusively. A parent acceptance check or any extra instruction opts out.
+function creationOnly(step) {
+  if (step.type !== 'implementation' || step.verify || !step.files.length) return false;
+  const context = step.context.replace(/\n+Parent step \d+: [^\n]+\nReview only this ticket\. The final ticket checks the combined outcome\.$/, '');
+  const criterion = step.doneWhen.match(/^(.+?) (?:is created|are created|exists?|is present|are present)\.?$/i);
+  const request = context.match(/^Create (.+?)(?: (?:which (?:will serve|serves) )?as (?:the |an )?entry point(?: for the (?:application|app|project))?)?\.?$/i);
+  const listsPaths = (list) => {
+    const names = list.replaceAll('`', '').split(/,\s*(?:and )?| and /i);
+    return names.length === step.files.length && step.files.every((path) => names.some((name) => {
+      const plain = name.replace(/^the /i, '');
+      if (isDirectoryDeliverable(path)) {
+        return plain.replace(/ (folder|directory)$/i, '').replace(/\/$/, '') === path.slice(0, -1);
+      }
+      return plain.replace(/ file$/i, '') === path;
+    }));
+  };
+  return Boolean(criterion && request && listsPaths(criterion[1]) && listsPaths(request[1]));
+}
+
 // Runs the step's reviews in order. Resolves with each review and the overall verdict:
 // BLOCKED if any review says so, else NEEDS WORK if any does, else GOOD (also when none were asked for).
 async function reviewStep({ run, goal, file, step, text: stepText, output, workDir, files, prior, requireTests, executorCommands, tickets = [], coordinators = false, guidance = '', followups = '' }) {
   const reviews = [];
   const deliverables = [...new Set([...files, ...step.files])];
-  const scaffold = step.type === 'scaffold';
+  const structureOnly = !tickets.length && !prior.length && creationOnly(step) &&
+    deliverables.every((name) => step.files.includes(name));
+  const scaffold = step.type === 'scaffold' || structureOnly;
   const scaffoldChecks = [];
   if (scaffold) {
     for (const name of step.files.filter((file) => /\.(?:cjs|mjs|js|py)$/i.test(file))) {
@@ -413,6 +436,7 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
     if (allowExistenceOnly) {
       inspection += '\nIf the only current requirement is that the listed paths exist, the runner filesystem inspection is sufficient; include exactly "Evidence: existence only" on its own line. Never use this for content, behavior, or other requirements.';
     }
+    if (structureOnly) inspection += '\nThis ticket only creates the listed paths. Check their types and the supplied syntax results. Tests: not applicable is valid for this structure-only work.';
     const codeFiles = deliverables.some((file) => CODE_PATH.test(file));
     const scaffoldBehavior = scaffold && !step.verify &&
       /\b(?:loads?|loaded|initiali[sz](?:e[sd]?|ing|ation)|executes?|runs?|renders?|responds?|logs?)\b/i.test(step.doneWhen);
