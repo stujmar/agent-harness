@@ -323,6 +323,22 @@ and one final correction. On timeout Scrum can break the remaining work into sma
 The runner saves partial writes, fingerprints and the shared ten-minute agent time budget in
 `run-state.json`. Repeating `proceed` does not reset the budget.
 
+### npm audit follow-ups
+
+For a successful standalone `npm install`, `npm i` or `npm ci` with vulnerability warnings,
+the coordinated runner opens a high-priority follow-up and checks the current audit in the
+recorded command folder. This requires a local package.json and package-lock.json.
+If findings remain, the runner can update the dependency tree and lockfile once using
+`npm audit fix --ignore-scripts --no-force`. It repeats the audit after the attempt and
+runs `npm ls --depth=0`. Recovery uses up to 90 seconds of the existing task budget.
+
+A clean audit and valid dependency tree close the ticket. Remaining advisories stay open
+for review and do not independently block an installation-only task. A failed tree check
+or unmet clean-audit requirement prevents acceptance. QA still checks other requirements.
+For a previous review paused on npm vulnerabilities, use `proceed` to request one recheck
+even at the review limit. Changing the manifest or lockfile allows fresh evidence.
+This recovery excludes global installs, prefix/workspace flags and chained commands.
+
 Tickets are named `BUG-N.md` and contain `Priority`, `Status`, `Step`, `Assigned`, `Blocked by`,
 `Finding`, and `Technical review`. The MVP assigns QA bugs to `developer`. Dependencies default to
 `none`; edit `Blocked by` to links such as `[BUG-2](BUG-2.md), [BUG-3](BUG-3.md)` when needed.

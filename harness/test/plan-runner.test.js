@@ -2375,3 +2375,70 @@ Review only this ticket. The final ticket checks the combined outcome.
   assert.match(await read('01-write-add.md'), /node --check src\/index.js.*exit code 0/);
   assert.match(await read('tickets/BUG-1.md'), /Status: open[\s\S]*Vega/);
 });
+
+for (const scenario of ['already fixed', 'compatible fix', 'major upgrade', 'security required', 'broken tree']) {
+  test(`npm installation review recovery: ${scenario}`, async () => {
+    const folder = 'frontend';
+    const cwd = path.join(work, folder);
+    await fs.mkdir(cwd);
+    for (const file of ['package.json', 'package-lock.json']) await fs.writeFile(path.join(cwd, file), '{}');
+    const task = withFiles(step(1, 'Install frontend dependencies', 'developer', 'qa'), 'none')
+      .replace('Status:', 'Type: verification\nVerify: npm install\nStatus:')
+      .replace('it is done.', scenario === 'security required' ? 'No vulnerabilities remain.' : 'Frontend dependencies are installed.');
+    await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+    const install = { ...RUN, command: 'npm install', folder, output: '4 high severity vulnerabilities' };
+    let manuallyFixed = false;
+    const resume = scenario === 'already fixed';
+    if (resume) {
+      const fingerprint = createHash('sha256').update(stepInstructions(task)).digest('hex');
+      await fs.writeFile(path.join(dir, 'run-state.json'), JSON.stringify({
+        1: { attempts: 1, files: [], fingerprint, feedback: 'BLOCKED\nReview incomplete: 4 high severity vulnerabilities. Run npm audit fix --force.',
+          outcome: 'review_incomplete', reviewRecoveries: 2,
+          reviewPending: { text: 'Installed.', commands: [install], files: [], executor: 'developer', ticketIds: [] } },
+      }));
+    }
+    const calls = [];
+    let review;
+    const agents = fakeAgents({
+      developer: { text: 'Installed.', commands: [install] },
+      'qa-reviewer': (prompt) => {
+        review = prompt;
+        return 'GOOD\nTests: not applicable; installation.';
+      },
+      planner: HANDOFF, writer: 'ok',
+    });
+    const runNpm = async (request) => {
+      calls.push(request);
+      if (request.argv[1] === 'ls') return { ...RUN, exitCode: scenario === 'broken tree' ? 1 : 0 };
+      const total = manuallyFixed || resume || (scenario === 'compatible fix' && calls.length > 1) ? 0 : 4;
+      return { ...RUN, exitCode: total ? 1 : 0, output: JSON.stringify({ metadata: { vulnerabilities: { total } } }) };
+    };
+    const options = { dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, runNpm, coordinators: true };
+    const result = await runPlan(options);
+    assert.equal(agents.calls.filter(c => c.name === 'developer').length, resume ? 0 : 1);
+    assert.ok(calls.every(c => c.cwd === cwd));
+    const audit = 'npm audit --json --loglevel=silent';
+    assert.deepEqual(calls.map(c => c.argv.join(' ')), resume ? [audit, 'npm ls --depth=0'] :
+      [audit, 'npm audit fix --ignore-scripts --no-force', audit, 'npm ls --depth=0']);
+    const fixed = resume || scenario === 'compatible fix';
+    assert.ok((await read('tickets/BUG-1.md')).includes(fixed ? 'Status: fixed' : 'Status: open'));
+    if (scenario === 'security required' || scenario === 'broken tree') {
+      assert.match(result, /review_incomplete/);
+      if (scenario === 'security required') {
+        assert.match(await runPlan(options), /review_incomplete/);
+        assert.match(await runPlan(options), /Review limit reached/);
+        assert.equal(calls.length, 4);
+        manuallyFixed = true;
+        await fs.writeFile(path.join(cwd, 'package-lock.json'), '{"lockfileVersion":3}');
+        assert.match(await runPlan(options), /All 2 remaining steps/);
+        assert.equal(calls.length, 6);
+        assert.match(await read('tickets/BUG-1.md'), /Status: fixed/);
+        await assert.rejects(read('tickets/BUG-2.md'), { code: 'ENOENT' });
+      }
+    } else {
+      assert.match(review, /Latest dependency evidence/);
+      assert.match(result, /All 2 remaining steps/);
+      assert.match(await read('01-write-add.md'), /Current audit:/);
+    }
+  });
+}

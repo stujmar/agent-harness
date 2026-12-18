@@ -18,6 +18,7 @@ import {
   ticketPath, updateTaskTicket, updateTicket, validateDependencies,
 } from './tickets.js';
 import { isVisualAsset, referencedAssets, validateAsset } from './assets.js';
+import { auditInstall, recoverInstall } from './npm-recovery.js';
 import { resolveWorkspacePath } from './workspace-tools.js';
 import { normalizeCommand, sameCommand, runCommand } from './terminal.js';
 
@@ -344,7 +345,7 @@ function creationOnly(step) {
 
 // Runs the step's reviews in order. Resolves with each review and the overall verdict:
 // BLOCKED if any review says so, else NEEDS WORK if any does, else GOOD (also when none were asked for).
-async function reviewStep({ run, goal, file, step, text: stepText, output, workDir, files, prior, requireTests, executorCommands, tickets = [], coordinators = false, guidance = '', followups = '' }) {
+async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText, output, workDir, files, prior, requireTests, executorCommands, tickets = [], coordinators = false, guidance = '', followups = '' }) {
   const reviews = [];
   const deliverables = [...new Set([...files, ...step.files])];
   const structureOnly = !tickets.length && !prior.length && creationOnly(step) &&
@@ -410,6 +411,8 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
     : '';
   const evidence = [
     'Runner evidence for this review. The runner updates status after acceptance.',
+    auditEvidence ? `Latest dependency evidence (supersedes install-time audit warnings): ${auditEvidence}
+Check the actual acceptance criteria. For installation alone, a successful install and passing dependency tree check are sufficient. Audit findings already have a separate ticket. Do not duplicate it or require a forced upgrade. Enforce explicit security requirements.` : '',
     directoryEvidence, fileEvidence,
     verifiedCommand ? `Required Verify result:\n${renderRuns([verifiedCommand])}` : '',
     scaffoldChecks.length ? `Structure checks only:\n${renderRuns(scaffoldChecks)}` : '',
@@ -530,7 +533,7 @@ async function reviewStep({ run, goal, file, step, text: stepText, output, workD
     const effectiveVerdict = error || external ? 'BLOCKED' : findings.some(isUrgent) ? 'NEEDS WORK' : 'GOOD';
     reviews.push({
       kind, label, text, verdict, effectiveVerdict, commands, findings, error, needsTests,
-      evidence: kind === kinds[0] ? [directoryEvidence, fileEvidence, ...prior].filter(Boolean).join('\n').trim() : '',
+      evidence: kind === kinds[0] ? [auditEvidence, directoryEvidence, fileEvidence, ...prior].filter(Boolean).join('\n').trim() : '',
       verification: kind === kinds[0] ? verifiedCommand : null,
       outcome: error ? 'review_incomplete' : external ? 'external_dependency' : findings.some(isUrgent) ? 'product_defect' : 'accepted',
     });
@@ -655,6 +658,10 @@ async function workspaceEntry(workDir, file) {
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
     throw error;
   }
+}
+
+async function dependencyFingerprint(workDir, folder = '.') {
+  return workspaceFingerprint(workDir, '', ['package.json', 'package-lock.json'].map(name => path.join(folder, name)));
 }
 
 async function workspaceFingerprint(workDir, text, files) {
@@ -1064,7 +1071,19 @@ export async function runPlan(options) {
         await persistState();
       }
       activeBudget = history.budget;
-      if (history.reviewPending && history.reviewRecoveries >= MAX_REVIEW_PASSES) {
+      // A file-free install has no deliverables in its normal fingerprint.
+      // Permit a fresh read after a manual dependency change, without renewing
+      // execution budgets or repeating an automatic repair.
+      if (history.reviewPending && history.auditRecovered && history.auditFingerprint) {
+        const install = auditInstall(history.reviewPending.commands, history.feedback);
+        if (install && history.auditFingerprint !== await dependencyFingerprint(workDir, install.folder)) {
+          history.auditRecovered = false;
+        }
+      }
+      const auditResume = coordinators && history.outcome === 'review_incomplete' &&
+        !history.auditRecovered && (history.auditBlocked || /vulnerabilit|npm audit/i.test(history.feedback)) &&
+        history.reviewPending && auditInstall(history.reviewPending.commands, history.feedback);
+      if (history.reviewPending && history.reviewRecoveries >= MAX_REVIEW_PASSES && !auditResume) {
         return `Step ${step.number} review paused. Review limit reached. Saved work is unaccepted. ` +
           `Resolve the review issue before explicitly renewing this step's budget.\n${clip(history.feedback, MAX_FEEDBACK_CHARS)}`;
       }
@@ -1075,6 +1094,57 @@ export async function runPlan(options) {
           `Inspect ${PLAN_DIR}/${file} and resolve the cause before explicitly renewing this step's budget.\n${clip(history.feedback, MAX_FEEDBACK_CHARS)}`;
       }
     }
+
+    async function checkInstallation(install) {
+      const folder = install.folder || '.';
+      const finding = `Review npm vulnerabilities in ${folder}. Verify compatible updates with npm audit and npm ls --depth=0.`;
+      let bug = bugs.find(b => b.step === step.number && b.finding === finding);
+      if (!bug) {
+        const id = Math.max(0, ...bugs.map(b => b.id), ...tickets.keys()) + 1;
+        bug = { id, finding, step: step.number, priority: 'high', status: 'open' };
+        bugs.push(bug);
+        await ensureTickets(bugs, tickets, save);
+        await save(BUG_LOG_FILE, renderBugLog(bugs), 'qa-reviewer');
+      }
+      progress('developer', `BUG-${bug.id}: checking installed dependencies in ${folder}`);
+      const started = now();
+      activeBudget.startedAt = started;
+      await persistState();
+      let result;
+      try {
+        result = await recoverInstall({
+          workDir, folder, execute: options.runNpm,
+          remaining: () => Math.min(90_000, stepTimeoutMs - activeBudget.elapsedMs) - (now() - started),
+          beforeFix: async () => {
+            if (history.auditFixAttempted) return false;
+            history.auditFixAttempted = true;
+            await persistState();
+            progress('developer', `BUG-${bug.id}: trying compatible npm updates without lifecycle scripts`);
+            return true;
+          },
+        });
+      } catch (error) {
+        result = { summary: `Dependency recheck incomplete: ${error.message}` };
+      } finally {
+        activeBudget.elapsedMs += Math.max(0, now() - started);
+        delete activeBudget.startedAt;
+      }
+      bug.status = result.installed && result.count === 0 ? 'fixed' : 'open';
+      const updated = updateTicket(tickets.get(bug.id), { status: bug.status, review: result.summary });
+      tickets.set(bug.id, updated);
+      await save(ticketPath(bug.id), updated.text, 'developer');
+      await save(BUG_LOG_FILE, renderBugLog(bugs), 'qa-reviewer');
+      history.auditRecovered = true;
+      history.auditFingerprint = await dependencyFingerprint(workDir, folder);
+      const requireClean = /\b(?:no|zero|0) (?:known )?vulnerabilities|vulnerability[- ]free|clean (?:npm )?audit|audit (?:must )?pass(?:es)?\b/i
+        .test(step.doneWhen + '\n' + step.context);
+      history.auditBlocked = !result.installed || (requireClean && result.count !== 0);
+      history.auditEvidence = `BUG-${bug.id} (${bug.status}) in ${folder}. ${result.summary}`;
+      history.fingerprint = await workspaceFingerprint(workDir, text, history.files);
+      trace('dependency-recovery', { step: step.number, ...result });
+      await persistState();
+    }
+
     const existingUrgent = () => [...tickets.values()].filter((ticket) =>
       ticket.step === step.number && ticket.status === 'open' && isUrgent(ticket));
     const label = `Step ${step.number}: ${step.title}`;
@@ -1268,8 +1338,17 @@ export async function runPlan(options) {
           await save(ticketPath(ticket.id), updated.text, 'qa-reviewer');
           tickets.set(ticket.id, updated);
         }
-        ({ reviews, verdict } = await reviewStep({
-          run, goal, file, step, text, output, workDir, files: [...saved], prior,
+        const install = coordinators && auditInstall(reply.commands, reviewingSaved ? history.feedback : '');
+        if (install && (!reviewingSaved || !history.auditRecovered)) {
+          await checkInstallation(install);
+        }
+        if (install && history.auditBlocked) {
+          verdict = 'BLOCKED';
+          const error = `Required dependency check did not pass. ${history.auditEvidence}`;
+          reviews = [{ kind: 'qa', label: 'Dependency verification', verdict, commands: [], error,
+            text: `BLOCKED\nReview incomplete: ${error}`, outcome: 'review_incomplete' }];
+        } else ({ reviews, verdict } = await reviewStep({
+          run, auditEvidence: install && history.auditEvidence, goal, file, step, text, output, workDir, files: [...saved], prior,
           requireTests: (executor === 'developer' && step.type !== 'decision') || step.type === 'feature', executorCommands: reply.commands, tickets: activeTickets,
           coordinators, guidance: reply.guidance ?? '',
           followups: clip(plan.steps.slice(index + 1).filter(({ step: next }) => next && next.status !== 'done')
@@ -1293,7 +1372,9 @@ export async function runPlan(options) {
         await save(file, text, 'scrum-master');
         await persistState();
         trace('review-recovery', { step: step.number, outcome: history.outcome, error: incomplete.error });
-        const nextAction = history.reviewRecoveries >= MAX_REVIEW_PASSES || activeBudget.elapsedMs >= stepTimeoutMs
+        const nextAction = history.auditBlocked
+          ? 'Resolve the dependency check and say "proceed" after updating the manifest or lockfile.'
+          : history.reviewRecoveries >= MAX_REVIEW_PASSES || activeBudget.elapsedMs >= stepTimeoutMs
           ? "Resolve the review issue before explicitly renewing this step's budget."
           : 'Resolve the missing prerequisite or evidence, then retry review of the saved work with "proceed".';
         return `Step ${step.number} review paused (${history.outcome}): ${incomplete.text}\nWork is saved and unaccepted. ${nextAction}`;
