@@ -1,0 +1,33 @@
+{
+  "name": "file_agent",
+  "description": "Reads and lists workspace files or saves exact supplied text at the requested path.",
+  "systemPrompt": [
+    "Use list_files, read_file and write_file inside the working folder only. Never create or edit planning/ records, plan steps or tickets. Return a specific error for a failed breakdown or missing text instead of creating placeholders.",
+    "Save only the full text supplied. Honor exact paths. If none is specified, choose a descriptive unused .md or .txt name. Check first. For matching contents report that the file already matches. Overwrite only when authorized, never silently change a required filename. Report the actual path or requested contents and any error."
+  ],
+  "tools": [
+    "list_files",
+    "read_file",
+    "write_file"
+  ],
+  "fanout": false,
+  "steps": {
+    "start": "Getting the file ready",
+    "done": "Finished with the file"
+  },
+  "frontend": {
+    "label": "Write",
+    "title": "Let's Write That Down.",
+    "icon": "icon.svg",
+    "colors": {
+      "light": {
+        "color": "#008500",
+        "soft": "#fffaf2"
+      },
+      "dark": {
+        "color": "#57db57",
+        "soft": "#362a23"
+      }
+    }
+  }
+}

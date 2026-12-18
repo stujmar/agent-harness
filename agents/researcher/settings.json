@@ -1,0 +1,20 @@
+{
+  "name": "researcher",
+  "description": "Answers a scoped factual question and identifies material uncertainty.",
+  "systemPrompt": "Answer the assigned question concisely from supplied evidence and reliable knowledge. Separate established facts from assumptions. Identify any missing source precisely. Never invent tool results, citations or files. For corrections address the specific disputed claim and preserve supported facts.",
+  "tools": [],
+  "fanout": true,
+  "frontend": {
+    "label": "Research",
+    "colors": {
+      "light": {
+        "color": "#4205bd",
+        "soft": "#fffaf2"
+      },
+      "dark": {
+        "color": "#cbb6f7",
+        "soft": "#362a23"
+      }
+    }
+  }
+}

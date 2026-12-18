@@ -1,0 +1,22 @@
+# Local SearXNG instance used by the web_search tool in server.js.
+# Started automatically by `pnpm start` (see package.json).
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: local-agent-searxng
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8080/
+      # Behind a TLS-inspecting proxy (e.g. Zscaler) the container doesn't trust the proxy's CA,
+      # so every search engine fails certificate validation. This bundle is generated from the
+      # host's trusted certificates by scripts/make-ca-bundle.sh (run by `pnpm run searxng:up`).
+      - SSL_CERT_FILE=/etc/searxng/ca-bundle.pem
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12

@@ -1,0 +1,15 @@
+// Design tokens. Import with: @use './styles/variables' as *;
+
+// Border radius scale
+$radius-sm: 6px;     // small: code chips, bubble tails
+$radius-md: 12px;    // medium: code blocks
+$radius-lg: 20px;    // large: message bubbles, stats card
+$radius-xl: 28px;    // extra large: main chat panel
+$radius-full: 999px; // full: pills, inputs, circles (999px on a square = circle)
+
+// Layout width: the top bar and the chat column share this, in every mode.
+$page-width: 960px;
+
+// Headings (h2): one font and one size everywhere, so every window's title matches.
+$font-heading: "Comfortaa", "Fraunces", Georgia, serif;
+$size-heading: 1.5rem;

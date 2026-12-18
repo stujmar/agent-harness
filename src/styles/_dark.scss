@@ -1,0 +1,236 @@
+@mixin workspace {
+  color-scheme: dark;
+  --cream: #131517;
+  --card: #1a1c1f;
+  --ink: #d7dce2;
+  --muted: #a1a9b3;
+  --honey: #2a2e33;
+  --latte: #23272c;
+  --line: #30343a;
+  --terracotta: #096da8;
+  --terracotta-dark: #70baff;
+  --blue: #7fb0f0;
+  --blue-soft: #1d3150;
+  --green: #7fcf9a;
+  --green-soft: #1d3a2a;
+  --focus: #399df5;
+  --error: #ff938b;
+
+  body {
+    padding: 0;
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  * { scrollbar-width: thin; scrollbar-color: #474d55 transparent; }
+  button:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+  h2, .graphs-column h3 {
+    margin: 0;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: normal;
+    color: var(--ink);
+  }
+
+  // Window toolbar
+  .topbar {
+    max-width: none;
+    margin: 0;
+    padding: 4px 8px;
+    gap: 4px;
+    background: var(--card);
+    border-bottom: 1px solid var(--line);
+    --tool: 30px;
+
+    &::after { content: none; }
+    .topbar-left, .topbar-right { gap: 3px; }
+    button {
+      width: var(--tool);
+      height: var(--tool);
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      &:hover:not(:disabled) { background: var(--latte); color: var(--ink); }
+    }
+    button svg { width: 17px; height: 17px; }
+    .icon-toggle {
+      --size: var(--tool);
+      width: calc(2 * var(--tool));
+      .knob { --knob: calc(var(--tool) - 2px); border-radius: 4px; box-shadow: none; }
+      .slot { opacity: 1; }
+      .slot.active { color: var(--terracotta-dark); }
+    }
+    .history-toggle.on { background: var(--honey); color: var(--terracotta-dark); }
+  }
+  .notice, .workspace-panel .error, .workspace-panel .clear-folder { color: var(--error); }
+  .topbar-notice { margin: 0; padding: 4px 12px; max-width: none; }
+  .settings-dialog {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    box-shadow: 0 8px 32px #0008;
+    &::backdrop { background: #0007; }
+    select { font: inherit; background: var(--latte); padding: 5px; }
+  }
+
+  // Adjacent panes share one divider. The middle pane owns the editor background.
+  .layout, .graphs-column, .chat-column, .ticket-board, .lanes { gap: 0; }
+  .layout { max-width: none; align-items: stretch; }
+  .plan-panel, .graphs-column { background: var(--card); }
+  .plan-panel, .graphs-column > *, .ticket-board, .lane, .chat,
+  .chat-column .transcript, .chat-column .composer {
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    box-shadow: none;
+  }
+  .chat-column { display: flex; flex-direction: column; padding: 0; }
+  .chat-column .chat, .chat-column .transcript, .ticket-board { background: var(--cream); }
+  @media (min-width: 901px) {
+    .layout.has-plan.has-graphs {
+      grid-template-columns: clamp(215px, 22vw, 340px) minmax(0, 1fr) clamp(210px, 18vw, 260px);
+    }
+    .plan-panel { border-right: 1px solid var(--line); }
+    .graphs-column { border-left: 1px solid var(--line); }
+  }
+  @media (max-width: 900px) {
+    .plan-panel, .graphs-column { border-top: 1px solid var(--line); }
+    .chat-column { min-height: 100%; }
+    .chat-column.board-mode { height: 100%; min-height: 320px; }
+  }
+  @media (max-width: 355px) {
+    .topbar { --tool: 26px; padding-inline: 3px; }
+  }
+
+  .plan-head, .board-head, .title, .graphs-column :is(.head, .workspace-heading, .stats-head) {
+    min-height: 36px;
+    margin: 0;
+    padding: 0 12px;
+    gap: 8px;
+    background: var(--card);
+    border-bottom: 1px solid var(--line);
+  }
+  .board-head h2, .title {
+    display: flex;
+    align-items: center;
+    min-height: 35px;
+    box-shadow: inset 0 2px var(--focus);
+    background: var(--cream);
+  }
+  .board-head { padding-left: 0; }
+  .board-head h2 { padding: 0 14px; border-right: 1px solid var(--line); }
+  .title { align-self: flex-start; border-right: 1px solid var(--line); }
+  .title .mug, .agent-icon { width: 17px; height: 17px; }
+
+  // Ticket lanes
+  .legend { font-size: 12px; }
+  .legend :is(.swatch, .dot) { width: 8px; height: 8px; }
+  .lanes { grid-template-columns: repeat(var(--lanes), minmax(124px, 1fr)); }
+  .lane + .lane { border-left: 1px solid var(--line); }
+  .lane h3 {
+    align-items: center;
+    padding: 6px 9px;
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--line);
+  }
+  .lane .count {
+    padding: 0 5px;
+    border-radius: 8px;
+    background: var(--honey);
+    color: var(--ink);
+  }
+  .lane ol { gap: 0; }
+  .lane .card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 5px;
+    padding: 6px 9px;
+    background: var(--card);
+    border-left: 2px solid var(--agent);
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    box-shadow: none;
+    font-size: 13px;
+    &:hover { background: var(--latte); }
+    &.live {
+      animation: none;
+      outline: 1px solid var(--agent);
+      outline-offset: -1px;
+      background: color-mix(in srgb, var(--agent) 8%, var(--card));
+    }
+  }
+  .card-top { flex: auto; }
+  .card-id { font: 600 11px/1.5 ui-monospace, Menlo, monospace; }
+  .card-title { order: 1; flex-basis: 100%; margin: 0; }
+  .card-owner { font-size: 11px; }
+  .priority { background: var(--honey); border-radius: 3px; }
+  .priority.critical, .priority.blocking { background: #ac343a; }
+
+  // Conversation and the live output below the board
+  .chat-column:not(.board-mode) .chat { flex: 1 0 auto; gap: 0; }
+  .chat-column.stacked .composer { position: sticky; }
+  .chat-column .transcript { gap: 0; }
+  .chat-column.board-mode .chat { padding: 0; border-top: 1px solid var(--line); }
+  .chat-column.board-mode .active-strip { max-height: min(24dvh, 160px); }
+  .active-strip .stats-empty, .attachments, .chat .notice { margin: 6px 12px; }
+  .msg { padding: 8px 12px; border-radius: 4px; box-shadow: none; }
+  .msg.user { margin: 10px 12px 4px; }
+  .msg.assistant { max-width: 100%; background: none; }
+  .agent-panel {
+    padding: 8px 12px;
+    gap: 3px;
+    background: var(--card);
+    animation: none;
+    .agent-head { gap: 6px; }
+    h2 { color: var(--agent); }
+    .bubble { font-size: 13px; }
+    .status-toggle { color: var(--muted); }
+    .status-toggle:hover:not(:disabled) { color: var(--ink); }
+  }
+  .agent-panel + .agent-panel { border-top: 1px solid var(--line); }
+  .chat-column .composer {
+    margin: auto 0 0;
+    padding: 8px;
+    gap: 5px;
+    border-top: 1px solid var(--line);
+    background: var(--card);
+    input, button {
+      padding: 5px 9px;
+      border: 1px solid #41464c;
+      border-radius: 4px;
+      font-weight: 400;
+      box-shadow: none;
+    }
+    input:focus { border-color: var(--focus); }
+    button { background: var(--latte); color: var(--ink); }
+    button:not([type="button"]) { color: white; background: var(--terracotta); border-color: transparent; }
+    button:hover:not(:disabled) { transform: none; filter: brightness(1.2); }
+    .attach { padding: 5px; border: 0; background: transparent; }
+  }
+  .chip, .md code, .md pre { border-radius: 3px; background: var(--latte); }
+  .md h1 { font-size: 1.25em; }
+  .md h2 { font-size: 1.12em; }
+  .md h3 { font-size: 1em; }
+
+  // Plan and status sidebars
+  .plan-panel > :not(.plan-head) { padding: 0 10px; }
+  .plan-panel .plan-file { margin: 7px 0; font: 12px/1.5 ui-monospace, Menlo, monospace; }
+  .plan-block { grid-template-columns: 2px minmax(0, 1fr); gap: 6px; margin-bottom: 8px; }
+  .nav { width: 24px; height: 24px; border: none; border-radius: 3px; background: transparent; }
+  .graphs-column > * { flex: none; padding: 0 12px 12px; font-size: 13px; }
+  .graphs-column > * + * { border-top: 1px solid var(--line); }
+  .graphs-column :is(.head, .workspace-heading, .stats-head) {
+    margin: 0 -12px;
+    align-items: center;
+    background: var(--latte);
+  }
+  .agent-timing { gap: 8px; animation: none; }
+  .agent-timing .pie { width: 96px; height: 96px; }
+  .agent-timing .timeline { height: 6px; border-radius: 1px; }
+  .agent-timing .legend { gap: 3px; }
+  .workspace-panel .tree { margin: 0; font-size: 13px; }
+  .tree :is(.folder, .file) { padding: 2px 0; }
+  .tree li:hover { background: var(--latte); }
+  .stats :is(dl, .stats-empty) { margin-top: 8px; }
+}

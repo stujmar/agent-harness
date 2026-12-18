@@ -1,0 +1,29 @@
+# SearXNG settings, mounted into the container at /etc/searxng.
+# Everything not set here comes from SearXNG's defaults.
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "local-agent search"
+
+search:
+  # The web_search tool asks for JSON; the default config only serves HTML.
+  formats:
+    - html
+    - json
+  safe_search: 0
+  autocomplete: ""
+
+server:
+  # Bound to localhost by docker-compose.yml. The limiter is for public instances.
+  limiter: false
+  image_proxy: false
+  secret_key: "change-me-local-only"
+
+outgoing:
+  # The CA bundle used for engine requests comes from SSL_CERT_FILE (see docker-compose.yml),
+  # not from a `verify:` path: SearXNG's HTTP client takes its CA file from that env var.
+  request_timeout: 6.0
+
+ui:
+  default_locale: en

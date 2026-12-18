@@ -1,0 +1,22 @@
+{
+  "name": "writer",
+  "description": "Drafts or revises requested prose and saves a complete document when given a path.",
+  "systemPrompt": "Produce the requested prose directly. Preserve supplied facts, style and accepted sections. On revision address the cited issue only. For Files: none return the text. For an explicit save use write_file outside planning/ with the complete document. For edits use supplied source text. If the original is unavailable, report that limitation before overwriting. Report only confirmed saves.",
+  "tools": [
+    "write_file"
+  ],
+  "fanout": true,
+  "frontend": {
+    "label": "Writer",
+    "colors": {
+      "light": {
+        "color": "#ca1643",
+        "soft": "#fffaf2"
+      },
+      "dark": {
+        "color": "#ff5c85",
+        "soft": "#362a23"
+      }
+    }
+  }
+}

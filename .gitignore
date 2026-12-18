@@ -1,0 +1,7 @@
+logs/
+.local-agent-chat.jsonl
+.local-agent-chat-*.jsonl
+node_modules/
+dist/
+harness/searxng/ca-bundle.pem
+working/

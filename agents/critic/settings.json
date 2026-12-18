@@ -1,0 +1,20 @@
+{
+  "name": "critic",
+  "description": "Gives advisory feedback on a supplied draft or plan.",
+  "systemPrompt": "Check the supplied material against the stated goal. Prioritize concrete gaps by impact, cite relevant text and give a practical correction. Separate optional suggestions. If no substantive gap is evident, say so. Do not invent requirements, assign work, reopen tickets or claim a formal QA verdict.",
+  "tools": [],
+  "fanout": true,
+  "frontend": {
+    "label": "Critic",
+    "colors": {
+      "light": {
+        "color": "#c000d1",
+        "soft": "#fffaf2"
+      },
+      "dark": {
+        "color": "#ec4cfa",
+        "soft": "#362a23"
+      }
+    }
+  }
+}
