@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 export const DEFAULT_AGENT_DEADLINE_MS = 30 * 60_000;
+export const DEFAULT_MODEL_START_MS = 300_000;
 export const DEFAULT_AGENT_IDLE_MS = 120_000;
 export const MAX_MODEL_OUTPUT_TOKENS = 2048;
 
@@ -63,8 +64,11 @@ export class InvocationCancelledError extends Error {
 }
 
 export class InvocationIdleError extends Error {
-  constructor(timeoutMs) {
-    super(`Agent made no model or tool progress for ${timeoutMs} ms.`);
+  constructor(timeoutMs, phase) {
+    super(phase === 'waiting'
+      ? `No model output received for ${timeoutMs / 1000}s. Check Ollama availability and load before resuming.`
+      : `Agent made no model or tool progress for ${timeoutMs} ms (${phase}).`);
+    this.phase = phase;
     this.name = 'TimeoutError';
     this.code = 'AGENT_IDLE';
   }
@@ -81,9 +85,11 @@ export async function invokeWithDeadline(agent, input, {
   cancelSignal,
   onSignal,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_MS,
+  modelStartMs = Number(process.env.MODEL_START_TIMEOUT_MS ?? DEFAULT_MODEL_START_MS),
   onCancellationError = (error) => console.error('Agent cancellation failed:', error),
 } = {}) {
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) throw new Error('idleTimeoutMs must be positive.');
+  if (!Number.isFinite(modelStartMs) || modelStartMs <= 0) throw new Error('MODEL_START_TIMEOUT_MS must be positive.');
   const parentPolicy = currentInvocationPolicy();
   cancelSignal ??= parentPolicy.cancelSignal;
   const boundedMs = Math.max(0, Math.min(boundedDeadlineMs(timeoutMs),
@@ -120,11 +126,27 @@ export async function invokeWithDeadline(agent, input, {
   const onExternalAbort = () => cancel(cancelSignal.reason);
   cancelSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const reportProgress = () => {
+  let statusTimer;
+  const reportProgress = (phase = 'active', onSilence) => {
     if (finished || signal.aborted) return;
-    parentPolicy.reportProgress?.();
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => stop(new InvocationIdleError(idleTimeoutMs), rejectDeadline), idleTimeoutMs);
+    clearTimeout(statusTimer);
+    const limit = Math.min(phase === 'waiting' ? modelStartMs : idleTimeoutMs, boundedMs);
+    idleTimer = setTimeout(() => stop(new InvocationIdleError(limit, phase), rejectDeadline), limit);
+    // Arm the child first so it can report a timeout before its parent cancels it.
+    // Only the innermost invocation sends waiting notices.
+    parentPolicy.reportProgress?.(phase);
+    if (!onSilence) return;
+    const started = Date.now();
+    const notify = () => {
+      if (finished || signal.aborted) return;
+      const now = Date.now();
+      const remaining = Math.min(deadlineAt, started + limit) - now;
+      if (remaining <= 0) return;
+      onSilence(phase, Math.floor((now - started) / 1000), Math.ceil(remaining / 1000));
+      statusTimer = setTimeout(notify, 15_000);
+    };
+    statusTimer = setTimeout(notify, 15_000);
   };
   timer = setTimeout(() => stop(new InvocationDeadlineError(boundedMs), rejectDeadline),
     Math.max(0, deadlineAt - Date.now()));
@@ -137,6 +159,7 @@ export async function invokeWithDeadline(agent, input, {
     return await Promise.race([invocation, deadline, cancelled]);
   } finally {
     finished = true;
+    clearTimeout(statusTimer);
     clearTimeout(timer);
     clearTimeout(idleTimer);
     cancelSignal?.removeEventListener('abort', onExternalAbort);

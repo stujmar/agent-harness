@@ -37,7 +37,7 @@ import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Agent, AfterInvocationEvent, BeforeInvocationEvent, AfterToolCallEvent, BeforeToolCallEvent, ModelStreamUpdateEvent, tool } from '@strands-agents/sdk';
+import { Agent, AfterInvocationEvent, BeforeInvocationEvent, BeforeModelCallEvent, AfterModelCallEvent, AfterToolCallEvent, BeforeToolCallEvent, ModelStreamUpdateEvent, tool } from '@strands-agents/sdk';
 import { SequentialToolCallsModel } from './ollama-stream.js';
 import {
   assertWriteAllowed, currentInvocationPolicy, invokeWithDeadline, MAX_MODEL_OUTPUT_TOKENS, withInvocationPolicy,
@@ -763,6 +763,18 @@ function makeAgent(name, events, chain = [], messages) {
 }
 
 function reportModelProgress(agent, events, owner) {
+  let modelStarted;
+  const onSilence = (phase, seconds, remaining) => {
+    const state = phase === 'waiting' ? 'Waiting for first model output' : 'No new model output';
+    const detail = `${state} for ${seconds}s (${remaining}s until timeout)`;
+    events?.emit({ type: 'status', agent: owner, state: 'working', detail, progress: true });
+    log(owner, 'model waiting', { phase, seconds, remaining }, 'debug');
+  };
+  agent.addHook(BeforeModelCallEvent, () => {
+    modelStarted = Date.now();
+    currentInvocationPolicy().reportProgress?.('waiting', onSilence);
+  });
+  agent.addHook(AfterModelCallEvent, () => currentInvocationPolicy().reportProgress?.());
   let outputCharacters = 0;
   let reportedCharacters = 0;
   let lastReportedAt = 0;
@@ -775,11 +787,16 @@ function reportModelProgress(agent, events, owner) {
   agent.addHook(BeforeToolCallEvent, () => currentInvocationPolicy().reportProgress?.());
   agent.addHook(AfterToolCallEvent, () => currentInvocationPolicy().reportProgress?.());
   agent.addHook(ModelStreamUpdateEvent, ({ event }) => {
-    currentInvocationPolicy().reportProgress?.();
-    if (event.type === 'modelContentBlockDeltaEvent' && event.delta.type === 'textDelta') {
-      outputCharacters += event.delta.text.length;
-    }
+    if (event.type !== 'modelContentBlockDeltaEvent') return;
+    const chunk = event.delta.text ?? event.delta.input;
+    if (!chunk?.length) return;
+    currentInvocationPolicy().reportProgress?.('streaming', onSilence);
     const now = Date.now();
+    if (modelStarted !== undefined) {
+      log(owner, 'first model output', { ms: now - modelStarted }, 'debug');
+      modelStarted = undefined;
+    }
+    outputCharacters += chunk.length;
     if (lastReportedAt && now - lastReportedAt < 1000 && outputCharacters - reportedCharacters < 160) return;
     lastReportedAt = now;
     reportedCharacters = outputCharacters;
@@ -830,7 +847,10 @@ async function runAgentOnce(name, prompt, events, detail, policy = {}) {
   } catch (err) {
     log(name, 'step invocation failed', { error: err, commands: activity.commands, files: [...activity.files] }, 'error');
     if (policy.captureError) return {
-      text: '', error: errorMessage(err), commands: activity.commands, files: [...activity.files],
+      text: '', error: errorMessage(err),
+      timedOut: err.code === 'AGENT_IDLE' || err.code === 'AGENT_DEADLINE',
+      waitingForModel: err.phase === 'waiting',
+      commands: activity.commands, files: [...activity.files],
       searches: activity.searches, inspections: activity.inspections,
       writeLimitExceeded: activity.writeLimitExceeded ?? false,
     };

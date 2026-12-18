@@ -183,3 +183,50 @@ test('protected writes include symlink aliases and do not escape their policy sc
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('nested model startup gets extra time, then a stalled stream hits the ordinary idle limit', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const notices = [];
+  let progress;
+  const child = {
+    invoke() {
+      progress = currentInvocationPolicy().reportProgress;
+      progress('waiting', (...args) => notices.push(args));
+      return new Promise(() => {});
+    },
+    cancel() {},
+  };
+  const router = { invoke: () => invokeWithDeadline(child, 'step', { modelStartMs: 300000 }), cancel() {} };
+  const stopped = assert.rejects(invokeWithDeadline(router, 'run', { modelStartMs: 300000 }),
+    (error) => error.code === 'AGENT_IDLE' && error.phase === 'streaming');
+  await Promise.resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(15000);
+  assert.deepEqual(notices, [['waiting', 15, 285]]);
+  t.mock.timers.tick(135000);
+  progress('streaming');
+  const count = notices.length;
+  t.mock.timers.tick(120000);
+  await stopped;
+  assert.equal(notices.length, count);
+});
+
+test('waiting notifications do not reset the first-output timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let reports = 0;
+  const agent = {
+    invoke() {
+      currentInvocationPolicy().reportProgress('waiting', () => reports++);
+      return new Promise(() => {});
+    },
+    cancel() {},
+  };
+  const stopped = assert.rejects(invokeWithDeadline(agent, '', { modelStartMs: 31000 }),
+    (error) => error.code === 'AGENT_IDLE' && error.phase === 'waiting');
+  await Promise.resolve();
+  t.mock.timers.tick(15000);
+  t.mock.timers.tick(15000);
+  t.mock.timers.tick(1000);
+  await stopped;
+  assert.equal(reports, 2);
+});

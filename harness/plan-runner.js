@@ -1175,7 +1175,7 @@ export async function runPlan(options) {
         }
         // A timeout with budget left gets one Scrum split per step. The developer then resumes
         // with the first unfinished piece. Cancellations never reach here as timeouts.
-        if (reply.timedOut && coordinators && !history.timeoutSplit && activeBudget.elapsedMs < stepTimeoutMs) {
+        if (reply.timedOut && !reply.waitingForModel && coordinators && !history.timeoutSplit && activeBudget.elapsedMs < stepTimeoutMs) {
           history.timeoutSplit = true;
           await persistState();
           progress('scrum-master', `Step ${step.number} ran out of time; Scrum is splitting it into smaller tasks`);

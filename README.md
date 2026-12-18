@@ -444,13 +444,19 @@ cannot use file-write tools to change `planning/`; they save project artifacts e
 to planning metadata do not count as implementation progress. Terminal commands still run with
 the backend user's OS permissions; these policies are not an OS sandbox.
 
-An agent invocation pauses after 120 seconds without model-stream or tool progress, rather than
-after two minutes of productive work. Nested agents refresh their ancestors' progress watchdogs.
-A separate thirty-minute hard ceiling (or the shorter remaining shared task/parent allowance) still
-bounds total execution; progress cannot extend it. Each model response is capped at 2,048 output
-tokens. Timeouts abort the model request and cancel the SDK agent; client disconnects also request cancellation. Progress events expose streamed
-response character counts instead of leaving the UI at a silent spinner. These defaults introduce
-no new environment variables. Non-cooperative tools can continue until their own timeout/cancellation
+Each model call gets up to five minutes for its first nonempty output. Set
+`MODEL_START_TIMEOUT_MS` on the backend to change this window (for example,
+`MODEL_START_TIMEOUT_MS=360000 pnpm start`). Once output begins, 120 seconds
+without another output chunk or tool event triggers the idle timeout. Nested calls
+share their activity with the router. The ten-minute task budget and thirty-minute
+invocation ceiling still apply. Each response is capped at 2,048 output tokens.
+
+During model silence the chat reports elapsed wait and remaining time every 15 seconds.
+These updates never extend the timeout. The trace records first-output latency and
+stream progress. Silence alone cannot distinguish loading, queueing and a stalled model.
+A first-output timeout pauses the task without asking Scrum to split it. Check
+`ollama ps` and the Ollama server logs, then resume with `proceed` if budget remains.
+Timeouts abort the model request and cancel the SDK agent. Non-cooperative tools can continue until their own timeout/cancellation
 finishes; cancelled invocations retain their cancellation state so later file-tool writes are refused.
 
 Design reviewers receive the step instructions and incoming handoff alongside the agent's reply
