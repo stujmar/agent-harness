@@ -382,7 +382,13 @@ not a passed test or an invented product bug. The harness does not provide brows
 including for tasks without listed files. Later features and bug fixes remain tracked separately.
 For tasks with no file deliverables or bug tickets, a successful recorded run of the required `Verify`
 command counts as inspection evidence regardless of task type. QA still judges whether it covers the
-acceptance criteria, and feature tasks still require behavioral tests. For a simple file-creation
+acceptance criteria, and feature tasks still require behavioral tests.
+If a file-free implementation ticket uses a single supported command as its entire `Done when`
+and has no `Verify`, QA can use the latest matching successful run on that ticket, including an
+“up to date” result. The runner never executes acceptance text. A duplicate label or earlier
+ticket alone cannot establish completion. Use `proceed` for one fresh QA review if the previous
+runner exhausted retries asking to read the step despite this command evidence.
+For a simple file-creation
 criterion such as `The file is created` or `index.js exists`, QA may use the runner's regular-file
 check and report `Evidence: existence only` if the context has no other requirements; existence
 does not establish contents or behavior.

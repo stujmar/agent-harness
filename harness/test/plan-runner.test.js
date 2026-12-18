@@ -2570,3 +2570,42 @@ test('a generated structure partition checks JS syntax without requiring future 
   assert.match(prompt, /node --check main.js[\s\S]*node --check server.js/);
   assert.doesNotMatch(prompt, /QA must run focused behavioral tests/);
 });
+
+for (const mode of ['new', 'resume', 'still blocked', 'different', 'failed', 'zero tests']) {
+  test(`command-only duplicate ticket evidence: ${mode}`, async () => {
+    const command = mode === 'zero tests' ? 'node --test' : 'npm install vega vega-embed';
+    const task = withFiles(step(1, 'Install dependencies', 'developer', 'qa'), 'none')
+      .replace('it is done.', '`' + command + '`');
+    await fs.writeFile(path.join(dir, '01-write-add.md'), task);
+    const commands = [{ ...RUN, command, output: 'up to date, audited 89 packages\nfound 0 vulnerabilities' }];
+    if (mode === 'different') commands[0].command = 'npm install vega';
+    if (mode === 'failed') commands.push({ ...commands[0], exitCode: 1 });
+    if (mode === 'zero tests') commands[0].output = '# tests 0\n# pass 0';
+    const resume = mode === 'resume' || mode === 'still blocked';
+    if (resume) {
+      await fs.writeFile(path.join(dir, 'run-state.json'), JSON.stringify({
+        1: { attempts: 1, files: [], fingerprint: createHash('sha256').update(stepInstructions(task)).digest('hex'),
+          feedback: 'BLOCKED\nReview incomplete: Evidence missing: read the step with read_file at planning/01-write-add.md.',
+          outcome: 'review_incomplete', reviewRecoveries: 2,
+          reviewPending: { inventoryVersion: 1, text: 'Installed.', commands, files: [], executor: 'developer', ticketIds: [] } },
+      }));
+    }
+    const agents = fakeAgents({
+      developer: { text: 'Already done.', commands },
+      'qa-reviewer': { text: mode === 'still blocked' ? 'BLOCKED\nReview incomplete: Check the version.'
+        : 'GOOD\nTests: not applicable', inspections: [] },
+      planner: HANDOFF, writer: 'ok',
+    });
+    const options = { dir, executors: EXECUTORS, writers: new Set(['developer']), run: agents.run, coordinators: true };
+    const result = await runPlan(options);
+    assert.equal(agents.calls.filter(c => c.name === 'developer').length, resume ? 0 : 1);
+    if (mode === 'new' || mode === 'resume') {
+      assert.match(result, /All 2 remaining steps/);
+      assert.equal(agents.calls.filter(c => c.name === 'qa-reviewer').length, 1);
+      assert.match(await read('01-write-add.md'), /Recorded Done when command result:[\s\S]*up to date/);
+    } else {
+      assert.match(result, /review_incomplete/);
+      if (resume) assert.match(await runPlan(options), /Review limit reached/);
+    }
+  });
+}

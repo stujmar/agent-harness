@@ -21,7 +21,7 @@ import {
 import { isVisualAsset, referencedAssets, validateAsset } from './assets.js';
 import { auditInstall, recoverInstall } from './npm-recovery.js';
 import { isDirectoryDeliverable, reviewFiles, workspaceEntry } from './review-files.js';
-import { normalizeCommand, sameCommand, runCommand } from './terminal.js';
+import { normalizeCommand, parseCommand, sameCommand, runCommand } from './terminal.js';
 
 export const MAX_STEP_ATTEMPTS = 2; // initial execution and one direct correction
 export const MAX_ESCALATIONS = 1;
@@ -309,6 +309,16 @@ function creationOnly(step) {
   return Boolean(criterion && request && listsPaths(criterion[1]) && listsPaths(request[1]));
 }
 
+// Some file-free tickets put the whole command in Done when. Match only a
+// recorded execution on this ticket. Never execute acceptance text or infer
+// completion from a similar task, a handoff or the agent's duplicate label.
+function recordedCriterion(step, commands) {
+  if (step.verify || step.files.length || step.type !== 'implementation' ||
+      !step.doneWhen || parseCommand(step.doneWhen).error) return;
+  const result = commands.findLast(c => sameCommand(c.command, step.doneWhen));
+  if (result && !commandFailed(result) && (!isTestCommand(result) || ranTests(result))) return result;
+}
+
 // Runs the step's reviews in order. Resolves with each review and the overall verdict:
 // BLOCKED if any review says so, else NEEDS WORK if any does, else GOOD (also when none were asked for).
 async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText, output, workDir, files, prior, requireTests, executorCommands, tickets = [], coordinators = false, guidance = '', followups = '' }) {
@@ -353,6 +363,7 @@ async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText
     await reviewFiles(workDir, deliverables);
   // The execution gate checks the exact Verify command and its result before review.
   const verifiedCommand = step.verify && executorCommands.findLast((command) => sameCommand(command.command, step.verify));
+  const criterionRun = !tickets.length && !deliverables.length && recordedCriterion(step, executorCommands);
   const verified = verifiedCommand && !commandFailed(verifiedCommand) && (!isTestCommand(verifiedCommand) || ranTests(verifiedCommand));
   const pendingInspection = deliverables.filter(name =>
     !checkedDirectories.includes(name) && !documents.has(name) && !(binary.has(name) && verified));
@@ -360,7 +371,7 @@ async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText
     deliverables.every((name) => checkedDirectories.includes(name) || checkedFiles.includes(name));
   const pathsSufficient = structureOnly && existenceEvidence && !deliverables.some(isVisualAsset);
   const runnerInspected = deliverables.length ? pathsSufficient || !pendingInspection.length : !tickets.length &&
-    Boolean(verified || auditEvidence);
+    Boolean(verified || criterionRun || auditEvidence);
   const existenceCriterion = /^(?:the |a |an )?(?:new |empty )?(?:[a-z0-9_./-]+(?:\s+files?)?|files?(?:\s+[a-z0-9_./-]+)?)\s+(?:exists?(?:\s+in\s+the\s+project\s+directory)?|(?:is|are)\s+(?:created|present|in place))(?:\s+and\s+(?:exists?(?:\s+in\s+the\s+project\s+directory)?|(?:is\s+)?placed\s+in\s+the\s+project\s+structure))?\.?$/i.test(step.doneWhen.trim());
   const fileEvidence = checkedFiles.length
     ? `Runner filesystem inspection: confirmed these paths are regular files: ${checkedFiles.join(', ')}. ` +
@@ -370,11 +381,12 @@ async function reviewStep({ run, auditEvidence, goal, file, step, text: stepText
     ? `Runner filesystem inspection: confirmed these paths are directories: ${checkedDirectories.join(', ')}. ` +
       'Use list_files, not read_file, if you need to inspect their contents.'
     : '';
+  const criterionEvidence = criterionRun ? `Recorded Done when command result:\n${renderRuns([criterionRun])}` : '';
   const evidence = [
     'Runner evidence for this review. The runner updates status after acceptance.',
     auditEvidence ? `Latest dependency evidence (supersedes install-time audit warnings): ${auditEvidence}
 Check the actual acceptance criteria. For installation alone, a successful install and passing dependency tree check are sufficient. Audit findings already have a separate ticket. Do not duplicate it or require a forced upgrade. Enforce explicit security requirements.` : '',
-    directoryEvidence, fileEvidence, inventory,
+    directoryEvidence, fileEvidence, inventory, criterionEvidence,
     verifiedCommand ? `Required Verify result:\n${renderRuns([verifiedCommand])}` : '',
     scaffoldChecks.length ? `Structure checks only:\n${renderRuns(scaffoldChecks)}` : '',
     prior.length ? `Previously accepted tickets for this parent. Paths were rechecked now. Inspect contents or rerun checks as needed for combined acceptance:\n${prior.join('\n')}` : '',
@@ -393,6 +405,8 @@ Check the actual acceptance criteria. For installation alone, a successful insta
       inspection = '\nReview the complete files supplied directly. No duplicate read_file call is required. For static markup or styling alone, Tests: not applicable is appropriate unless the task requires tests.';
     } else if (kind === 'qa' && auditEvidence && runnerInspected && !deliverables.length) {
       inspection = '\nUse the refreshed dependency checks as inspection evidence. Do not rely on superseded installation warnings.';
+    } else if (kind === 'qa' && criterionRun) {
+      inspection = '\nThe recorded command matches Done when and is inspection evidence. An up-to-date result can satisfy the task without new writes. Check the working folder, output and remaining requirements. No duplicate step-file read is required.';
     } else if (kind === 'qa' && runnerInspected && !deliverables.length) {
       inspection = '\nThe recorded successful Verify command is inspection evidence; no duplicate step-file read is required. Check whether its output proves every current requirement.';
     } else if (coordinators && !runnerInspected && deliverables.length) {
@@ -418,7 +432,7 @@ Check the actual acceptance criteria. For installation alone, a successful insta
     }
     const prompt = reviewPrompt({
       evidence, kind, goal, file, step, text: stepText, output, filesText, tickets, guidance, followups, scaffold,
-      executorCommands: executorCommands.filter((c) => c !== verifiedCommand),
+      executorCommands: executorCommands.filter((c) => c !== verifiedCommand && c !== criterionRun),
     }) + inspection + assetPrompt;
     const inspections = [];
     const commands = [];
@@ -504,7 +518,7 @@ Check the actual acceptance criteria. For installation alone, a successful insta
     const effectiveVerdict = error || external ? 'BLOCKED' : findings.some(isUrgent) ? 'NEEDS WORK' : 'GOOD';
     reviews.push({
       kind, label, text, verdict, effectiveVerdict, commands, findings, error, needsTests,
-      evidence: kind === kinds[0] ? [auditEvidence, directoryEvidence, fileEvidence, inventory, ...prior].filter(Boolean).join('\n').trim() : '',
+      evidence: kind === kinds[0] ? [auditEvidence, directoryEvidence, fileEvidence, inventory, criterionEvidence, ...prior].filter(Boolean).join('\n').trim() : '',
       verification: kind === kinds[0] ? verifiedCommand : null,
       outcome: error ? 'review_incomplete' : external ? 'external_dependency' : findings.some(isUrgent) ? 'product_defect' : 'accepted',
     });
@@ -1050,7 +1064,14 @@ export async function runPlan(options) {
           (isStructurePartition(step) && /behavioral test run/i.test(history.feedback)) ||
           (history.auditRecovered && !history.auditBlocked && /vulnerabilit|npm audit/i.test(history.feedback))
         );
-      if (history.reviewPending && history.reviewRecoveries >= MAX_REVIEW_PASSES && !auditResume && !legacyEvidence) {
+      // Allow one corrected review of an unchanged checkpoint from the old
+      // step-read gate. Do not renew execution attempts or the time budget.
+      const pending = history.reviewPending;
+      const criterionResume = pending && (pending.inventoryVersion ?? 0) < 2 &&
+        history.outcome === 'review_incomplete' && !pending.files.length && !pending.ticketIds.length &&
+        history.feedback.endsWith(`Evidence missing: read the step with read_file at ${PLAN_DIR}/${file}.`) &&
+        recordedCriterion(step, pending.commands);
+      if (pending && history.reviewRecoveries >= MAX_REVIEW_PASSES && !auditResume && !legacyEvidence && !criterionResume) {
         return `Step ${step.number} review paused. Review limit reached. Saved work is unaccepted. ` +
           `Resolve the review issue before explicitly renewing this step's budget.\n${clip(history.feedback, MAX_FEEDBACK_CHARS)}`;
       }
@@ -1295,7 +1316,7 @@ export async function runPlan(options) {
       } else {
         history.reviewRecoveries = reviewingSaved ? (history.reviewRecoveries ?? 0) + 1 : 1;
         history.reviewPending = {
-          inventoryVersion: 1, text: output, commands: reply.commands, files: [...saved], executor,
+          inventoryVersion: 2, text: output, commands: reply.commands, files: [...saved], executor,
           ticketIds: activeTickets.map((ticket) => ticket.id),
         };
         history.files = [...new Set([...step.files, ...saved])];
